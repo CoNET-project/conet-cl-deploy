@@ -1130,10 +1130,13 @@ def params_binding(raw):
     return hashlib.sha256(_json.dumps(keep, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def as_user(user, argv):
-    if user == 'root':
-        return argv
-    return ['/usr/sbin/runuser', '-u', user, '--'] + argv
+def as_user(user, argv, home):
+    """Run argv as user with HOME forced to home.
+
+    runuser resets HOME from passwd; prefix /usr/bin/env HOME=… so npm/git
+    use the release directory even when the service user has no usable home.
+    """
+    return ['/usr/sbin/runuser', '-u', user, '--', '/usr/bin/env', 'HOME=' + home] + argv
 
 
 # A step runs only when every step it depends on PASSED; otherwise it is recorded as SKIPPED with the reason.
@@ -1204,19 +1207,22 @@ def stage_b(p, steps, facts):
     rroot = release_root(p)
     src = rroot + '/src'
     pkg_src = src + '/' + PKG_REL
-    env_home = {'HOME': fs(rroot)}
+    home = fs(rroot)
+    env_home = {'HOME': home}
     # B1: clone the daemon repository and check out the frozen commit
     os.mkdir(fs(rroot), 0o750)
     os.chown(fs(rroot), uid, gid)
     rc, _, _ = run(as_user(user, ['/usr/bin/git', 'clone', '--no-checkout', '--branch', DAEMON_BRANCH,
-                                  DAEMON_REPO_URL, fs(src)]), 240, env={'GIT_TERMINAL_PROMPT': '0', 'HOME': fs(rroot)})
+                                  DAEMON_REPO_URL, fs(src)], home), 240,
+                   env={'GIT_TERMINAL_PROMPT': '0', 'HOME': home})
     if rc != 0:
         raise Halt('B1_clone_failed')
-    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'checkout', '--detach', EXPECTED_COMMIT]), 120, env=env_home)
-    rc2, head, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'rev-parse', 'HEAD']), 30, env=env_home)
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'checkout', '--detach', EXPECTED_COMMIT], home),
+                   120, env=env_home)
+    rc2, head, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'rev-parse', 'HEAD'], home), 30, env=env_home)
     if rc != 0 or head.decode().strip() != EXPECTED_COMMIT:
         raise Halt('B1_head_mismatch')
-    rc3, dirty, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'status', '--porcelain']), 60, env=env_home)
+    rc3, dirty, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'status', '--porcelain'], home), 60, env=env_home)
     if rc3 != 0 or dirty.strip():
         raise Halt('B1_worktree_dirty')
     steps.append({'id': 'B1', 'name': 'clone at frozen commit', 'result': 'PASS'})
@@ -1227,8 +1233,9 @@ def stage_b(p, steps, facts):
     for f in ('package.json', 'package-lock.json'):
         shutil.copy(fs(src + '/' + f), fs(nm_src + '/' + f))
         os.chown(fs(nm_src + '/' + f), uid, gid)
-    rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--ignore-scripts', '--no-audit', '--no-fund']), 600,
-                   env={'HOME': fs(rroot), 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=fs(nm_src))
+    rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--ignore-scripts', '--no-audit', '--no-fund',
+                                  '--cache', fs(rroot + '/npm-cache')], home), 600,
+                   env={'HOME': home, 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=fs(nm_src))
     if rc != 0:
         raise Halt('B2_npm_ci_failed')
     steps.append({'id': 'B2', 'name': 'npm ci from lock file', 'result': 'PASS'})
@@ -1237,18 +1244,19 @@ def stage_b(p, steps, facts):
     archive = rroot + '/frozen.tar'
     os.mkdir(fs(export), 0o750)
     os.chown(fs(export), uid, gid)
-    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'archive', '--output', fs(archive), EXPECTED_COMMIT]),
-                   120, env=env_home)
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'archive', '--output', fs(archive), EXPECTED_COMMIT],
+                           home), 120, env=env_home)
     if rc != 0:
         raise Halt('B3_archive_failed')
     # Extract as the service user. --no-same-owner so root-owned archive members do not stay root;
     # modes from git archive are kept (no --no-same-permissions): they are already safe for a v1 tree.
-    rc, _, _ = run(as_user(user, ['/usr/bin/tar', '-x', '--no-same-owner', '-f', fs(archive), '-C', fs(export)]), 120)
+    rc, _, _ = run(as_user(user, ['/usr/bin/tar', '-x', '--no-same-owner', '-f', fs(archive), '-C', fs(export)],
+                           home), 120)
     if rc != 0:
         raise Halt('B3_extract_failed')
     gate_log = rroot + '/frozen-gate.log'
-    rc = run_to_file(as_user(user, [CTX['node'], fs(export + '/' + GATE_REL), fs(export), '--work', fs(rroot + '/frozen-work')]),
-                     120, fs(gate_log))
+    rc = run_to_file(as_user(user, [CTX['node'], fs(export + '/' + GATE_REL), fs(export), '--work',
+                                    fs(rroot + '/frozen-work')], home), 120, fs(gate_log))
     with open(fs(gate_log), 'rb') as f:
         gate_out = f.read()
     stripped = gate_out.rstrip()
@@ -1263,8 +1271,8 @@ def stage_b(p, steps, facts):
         os.mkdir(fs(out_dir), 0o750)
         os.chown(fs(out_dir), uid, gid)
         log = rroot + '/build-' + tag + '.log'
-        rc = run_to_file(as_user(user, ['/bin/bash', PKG_REL + '/build.sh']), 420, fs(log),
-                         env={'HOME': fs(rroot), 'OUT': fs(out_dir), 'NM': fs(nm_src + '/node_modules'),
+        rc = run_to_file(as_user(user, ['/bin/bash', PKG_REL + '/build.sh'], home), 420, fs(log),
+                         env={'HOME': home, 'OUT': fs(out_dir), 'NM': fs(nm_src + '/node_modules'),
                               'VERIFY_NWS': '1', 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'},
                          cwd=fs(src))
         with open(fs(log), 'rb') as f:

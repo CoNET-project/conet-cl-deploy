@@ -77,3 +77,6 @@ Re-runs stage P, then clones the daemon repository at the frozen commit, builds 
 and the state directory, installs the unit (`Restart=no`, not enabled; the whitelisted values are written as explicit
 `Environment=` lines, with no `EnvironmentFile`), makes one start, reads back the first-start receipt, and removes the one-shot drop-in.
 The drop-in removal is always attempted after a start or a halt.
+Service-user steps (git clone/checkout, `npm ci`, archive extract, frozen-source check, build) run under
+`runuser` with `HOME` set to the release directory via `/usr/bin/env`; `npm ci` also uses `--cache` under that
+directory so cache and logs stay inside the release tree.
