@@ -1,0 +1,1226 @@
+#!/usr/bin/python3
+"""CL fresh daemon cutover, remote stage tool r6.2d.
+
+Public script. It references only public endpoints (GitHub, rpc1, publicrpc). It contains no private host, path,
+account or key location. The on-chain contract address it checks is a public value.
+
+
+Started by the target-side wrapper after the wrapper has cloned this repository at a pinned commit and checked the
+sha256 of this file:
+    /usr/bin/python3 -I -S -B <this file> '<params JSON>'
+Site values (release root, state and lease paths, sockets, local endpoints, expected values) come only from the JSON argument.
+
+Stage P: read-only preflight. Writes nothing. Any uncertain result is FAIL.
+Stage B: re-runs P, then builds from the pinned daemon commit, installs the unit (Restart=no, not enabled), makes one
+         start, reads back, and removes the one-shot FRESH_START_B drop-in (always attempted after the start).
+Output: one JSON line on stdout. Never prints environment values, credential paths, or the argument.
+Exit codes: 0 PASS, 1 FAIL, 3 HALTED_IN_PLACE (stage B; evidence kept, nothing rolled back).
+Python 3.8 compatible, stdlib only.
+"""
+import hashlib
+import json as _json
+import os
+import re
+import shutil
+import signal
+import stat as _stat
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+TOOL_REV = 'r6.2d'
+SCHEMA = 'cl-fresh-cutover-r62'
+EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
+DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
+DAEMON_BRANCH = None  # set by validate_params from the daemon_branch parameter
+TOOL_REPO_URL = 'https://github.com/CoNET-project/conet-cl-deploy'
+TOOL_BRANCH = 'main'
+V1_UNIT = None  # set by validate_params from the v1_unit parameter
+NEW_UNIT = 'conet-cl.service'
+UNIT_DIR = '/etc/systemd/system'
+UNIT_PATH = UNIT_DIR + '/' + NEW_UNIT
+DROPIN_DIR = UNIT_PATH + '.d'
+DROPIN = DROPIN_DIR + '/10-fresh-start.conf'
+VDR = '0xc71e246DD78B37C2fABc905D340932F28F503433'
+CHAIN_ID = 224422
+FRESH_B = 2009199
+DEPLOY_BLOCK = 2009200
+MAX_UNITS = 5000
+CHUNK = 500
+RPC_PRIMARY = 'https://rpc1.conet.network'
+RPC_BACKUP = 'https://publicrpc.conet.network'
+RPC_TIMEOUT = 20
+TEMPLATE_REL = 'packaging/cl-payout-v2/systemd/conet-cl.service'
+MANIFEST_REL = 'packaging/cl-payout-v2/MANIFEST.expected.sha256'
+PKG_REL = 'packaging/cl-payout-v2'
+GATE_REL = PKG_REL + '/release-gate/frozen-source-check.cjs'
+# EIP-1967 implementation slot of the ValidatorDepositRedeem proxy.
+IMPL_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc'
+NON_PATH = '<non-path>'
+OUT_LIMIT = 1048576
+
+PARAM_KEYS = frozenset([
+    'stage', 'release_name', 'releases_root', 'state_dir', 'state_file', 'lease_file', 'projection_file',
+    'projection_gid', 'challenge_socket', 'signer_socket', 'excluded_release_names',
+    'v1_unit_file_states_allowed', 'vdr_code_sha256_expected', 'vdr_impl_expected', 'approval_ref',
+    'p_receipt_sha256', 'local_rpc_url', 'local_beacon_url', 'key_array_expected', 'v1_unit', 'daemon_branch'])
+# Keys left out of the parameter binding: they differ between stage P and stage B by design.
+BINDING_EXCLUDED = frozenset(['stage', 'approval_ref', 'p_receipt_sha256'])
+
+REQUIRED_ENV = [
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_PORT', 'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256', 'CONET_VALIDATOR_CL_PAYMENT_TLS_CA',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_CERT', 'CONET_VALIDATOR_CL_PAYMENT_TLS_KEY',
+    'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY', 'CONET_VALIDATOR_DEPOSIT_RPC_URL',
+]
+# The four credential keys. Each must be an absolute path in the environment file (checked in P05).
+CRED_PATH_ENV = ['CONET_VALIDATOR_CL_PAYMENT_TLS_CA', 'CONET_VALIDATOR_CL_PAYMENT_TLS_CERT',
+                 'CONET_VALIDATOR_CL_PAYMENT_TLS_KEY', 'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY']
+# Every name the daemon reads at start: the import closure of the entry point and the reporter, at the pinned commit.
+DAEMON_READ_KEYS = frozenset([
+    'BASE_BEAMIO_USER_CARD_MEMBERSHIP_GATE_LIB',
+    'CONET_BEAMIO_USER_CARD_MEMBERSHIP_GATE_LIB',
+    'CONET_CLAIM_BOOT_ID',
+    'CONET_CL_GUARDIAN_DB_FILE',
+    'CONET_CL_PROJECT_PUBKEYS_FILE',
+    'CONET_REFERRAL_MERCHANT_SHARE_MODULE',
+    'CONET_REFERRAL_PURCHASE_SPLIT_V1',
+    'CONET_RPC_HTTP_TIMEOUT_MS',
+    'CONET_USER_CARD_BEACON',
+    'CONET_USER_CARD_BEACON_IMPL',
+    'CONET_VALIDATOR_BEACON_REST_URL',
+    'CONET_VALIDATOR_CL_FLUSH_JOB_WATCHDOG_MS',
+    'CONET_VALIDATOR_CL_INTENT_WAIT_ALERT_MS',
+    'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_CA',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_CERT',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_KEY',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_PORT',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256',
+    'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOWLIST_FILE',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_CALLDATA_PER_ENTRY',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_CHUNKS_PER_TICK',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_CHUNK_BLOCKS',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_CONFIRMATION_DEPTH',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_DRY_RUN',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_FROM',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_BASE',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_LIMIT',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_PER_ENTRY',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_HISTORICAL_FLUSH_FLOOR',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_CALLDATA_BYTES',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_REALTIME_FLUSH_QUOTA',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_CONCURRENCY',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_TX_WAIT_MS',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE',
+    'CONET_VALIDATOR_DEPOSIT_REDEEM',
+    'CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK',
+    'CONET_VALIDATOR_DEPOSIT_RPC_URL',
+    'CONET_VALIDATOR_DRY_RUN',
+    'CONET_VALIDATOR_REDEEM_LISTENER',
+    'CONET_VDR_FIRST_BATCH_BUDGET_WEI',
+    'NODE_SALE_SPLITTER_BASE',
+    'RESIDENT_RUN_MS',
+    # Kept conservatively. A production build (packaging/cl-payout-v2/build.sh) replaces src/chainAddresses.ts
+    # with chainAddresses.build-source.ts, which does not read this name.
+    'BEAMIO_OPERATOR_CONFIG',
+])
+# Names this unit sets itself. EnvironmentFile overrides Environment=, so the v1 file must not carry them.
+UNIT_SET_KEYS = frozenset([
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK', 'CONET_VALIDATOR_DEPOSIT_REDEEM',
+    'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B',
+])
+# Daemon-read names that a v1 environment file may carry only after a reviewed tool revision. Empty at r6.2d.
+REVIEWED_V1_ENV_EXTRA = frozenset()
+FORBIDDEN_ENV = ['CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE',
+                 'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOWLIST_FILE', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH',
+                 'CONET_CL_GUARDIAN_DB_FILE', 'NODE_OPTIONS']
+LISTENER_TOKENS = ['validatorDepositRedeemListener']
+PROC_TOKENS = None  # set by validate_params: resident-entry.mjs and the v1 unit stem
+SIGNER_CALL_TOKENS = ['signer_fenceClTicket', 'signer_getClPayment', 'signer_sendTransaction',
+                      'sendSignerTx', 'sendClJobPayment', 'sendAuthenticatedClPayment']
+# Environment names whose values must match the daemon's own format rules (clPaymentHttps.ts). Format only.
+FORMAT_ENV = ['CONET_VALIDATOR_CL_PAYMENT_TLS_PORT', 'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME',
+              'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256']
+APPROVAL_RE = re.compile(r'CL-R6-([PB])-([0-9]{8}T[0-9]{4}Z)')
+DEPOSIT_KEY = 'CONET_VALIDATOR_DEPOSIT_RPC_URL'
+KEY_ARRAY_KEY = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY'
+BEACON_KEY = 'CONET_VALIDATOR_BEACON_REST_URL'
+VALUE_ENV = FORMAT_ENV + [DEPOSIT_KEY, KEY_ARRAY_KEY, BEACON_KEY]
+BEACON_PROBE_TIMEOUT = 10
+# Test seams. Production leaves ROOTFS empty; the test suite replaces run(), run_to_file(), sleep() and _rpc().
+ROOTFS = ''
+CTX = {}
+BUDGET = None
+ROOT_OWNER = (0, 0)
+P_CAP = {
+    'P01': 30, 'P02': 60, 'P03': 60 + 60 + (MAX_UNITS // CHUNK) * 120, 'P04': 60, 'P05': 60 + 30,
+    'P06': 60, 'P07': 90 + 90, 'P08': 60, 'P09': 30, 'P10': 6 * 30 + 30, 'P11': 12 * RPC_TIMEOUT, 'P12': BEACON_PROBE_TIMEOUT + 5,
+}
+B_CAP = {
+    'B1': 240 + 120 + 30 + 60, 'B2': 600, 'B3': 120 + 120 + 120, 'B4': 2 * 420, 'B5': 60 + 300,
+    'B6': 60, 'B7': 60, 'B8': 60 + 30, 'B9': 30, 'START': 120 + 240 + 20 + 30 + 60,
+    'FENCE_STOP': 320, 'CLEANUP': 60 + 30,
+}
+P_BUDGET = sum(P_CAP.values())
+B_BUDGET = P_BUDGET + sum(B_CAP.values())
+
+
+class Halt(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class Budget:
+    def __init__(self, seconds):
+        self.end = time.monotonic() + seconds
+
+    def take(self, cap):
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise Halt('budget_exhausted')
+        return min(cap, left)
+
+
+def fs(path):
+    return ROOTFS + path
+
+
+def run(argv, cap, env=None, cwd=None, stdin=None):
+    t = BUDGET.take(cap) if BUDGET is not None else cap
+    e = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C', 'LANG': 'C'}
+    if env:
+        e.update(env)
+    try:
+        p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=t, env=e, cwd=cwd, check=False)
+    except subprocess.TimeoutExpired:
+        return 124, b'', b''
+    except OSError:
+        return 127, b'', b''
+    if len(p.stdout) > OUT_LIMIT:
+        raise Halt('stdout_too_large')
+    return p.returncode, p.stdout, p.stderr[:4096]
+
+
+def run_to_file(argv, cap, path, env=None, cwd=None):
+    """Full stdout goes to a file, never through a capture buffer, so no output can be cut short."""
+    t = BUDGET.take(cap) if BUDGET is not None else cap
+    e = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LC_ALL': 'C', 'LANG': 'C'}
+    if env:
+        e.update(env)
+    with open(path, 'wb') as fo:
+        try:
+            p = subprocess.run(argv, stdout=fo, stderr=subprocess.PIPE, timeout=t, env=e, cwd=cwd, check=False)
+        except subprocess.TimeoutExpired:
+            return 124
+        except OSError:
+            return 127
+    return p.returncode
+
+
+def sleep(seconds):
+    time.sleep(seconds)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree_hash(root):
+    lines = []
+    for dp, dn, fn in os.walk(root):
+        dn.sort()
+        for name in sorted(fn):
+            full = os.path.join(dp, name)
+            rel = os.path.relpath(full, root)
+            st = os.lstat(full)
+            if _stat.S_ISLNK(st.st_mode):
+                lines.append('L %s -> %s' % (rel, os.readlink(full)))
+            elif _stat.S_ISREG(st.st_mode):
+                lines.append('F %s %s %o' % (rel, sha256_file(full), _stat.S_IMODE(st.st_mode)))
+    return hashlib.sha256('\n'.join(lines).encode()).hexdigest()
+
+
+def parse_kv(text):
+    out = {}
+    for line in text.splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def sysctl_show(unit, props):
+    rc, out, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', ','.join(props), unit], 30)
+    if rc != 0:
+        raise Halt('systemctl_show_failed')
+    return parse_kv(out.decode('utf-8', 'replace'))
+
+
+def lstat_or_none(path):
+    try:
+        return os.lstat(fs(path))
+    except FileNotFoundError:
+        return None
+
+
+def absent(path):
+    """True only when the path is confirmed absent. Any other error is a failure, never absence."""
+    try:
+        os.lstat(fs(path))
+        return False
+    except FileNotFoundError:
+        return True
+
+
+def owner_name(uid):
+    import pwd
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        raise Halt('owner_unknown')
+
+
+def read_env_file(path):
+    """Returns (key names, credential values). Credential values stay in memory for the checks only and are
+    never printed. Other values are dropped at once. Paths that are not absolute are kept as NON_PATH."""
+    names, cred, fmt = set(), {}, {}
+    with open(fs(path), 'r', encoding='utf-8', errors='strict') as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            k = k.strip()
+            if k.startswith('export '):
+                k = k[7:].strip()
+            if not re.fullmatch(r'[A-Z0-9_]+', k):
+                continue
+            names.add(k)
+            if k in CRED_PATH_ENV:
+                val = v.strip().strip('"').strip("'")
+                cred[k] = val if val.startswith('/') else NON_PATH
+            if k in VALUE_ENV:
+                fmt[k] = v.strip().strip('"').strip("'")
+    return names, cred, fmt
+
+
+def is_loopback_url(url):
+    """True for an http URL whose host is 127.0.0.1 or ::1 and whose port is explicit."""
+    if not isinstance(url, str):
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+        port = u.port
+    except ValueError:
+        return False
+    return u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1') and port is not None and 1 <= port <= 65535
+
+
+def check_values(fmt, p):
+    """Boolean checks of values read in memory. Values are never printed or hashed."""
+    if not is_loopback_url(p['local_rpc_url']) or fmt.get(DEPOSIT_KEY, '') != p['local_rpc_url']:
+        raise Halt('deposit_rpc_url_not_local_expected')
+    if fmt.get(KEY_ARRAY_KEY, '') != p['key_array_expected']:
+        raise Halt('key_array_not_expected')
+    beacon = fmt.get(BEACON_KEY, '')
+    if beacon:
+        if not is_loopback_url(beacon):
+            raise Halt('beacon_url_not_loopback')
+        CTX['beacon_url'] = beacon
+    else:
+        CTX['beacon_url'] = p['local_beacon_url']
+    return {'deposit_rpc_url_is_local': True, 'key_array_match': True, 'beacon_url_set_in_env': bool(beacon)}
+
+
+def check_tls_formats(fmt):
+    """Format only, against the daemon rules. Values are checked in memory, never printed or hashed."""
+    port = fmt.get('CONET_VALIDATOR_CL_PAYMENT_TLS_PORT', '')
+    if not re.fullmatch(r'[0-9]{4,5}', port) or not (1024 <= int(port) <= 65535):
+        raise Halt('tls_port_format_invalid')
+    name = fmt.get('CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME', '')
+    if not re.fullmatch(r'[a-zA-Z0-9.-]{1,253}', name):
+        raise Halt('tls_server_name_format_invalid')
+    sha = fmt.get('CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256', '')
+    if not re.fullmatch(r'[0-9a-f]{64}', sha):
+        raise Halt('tls_server_cert_sha256_format_invalid')
+    fmt.clear()
+    return {'tls_port': 'format_ok', 'tls_server_name': 'format_ok', 'tls_server_cert_sha256': 'format_ok'}
+
+
+def release_root(p):
+    return p['releases_root'] + '/' + p['release_name']
+
+
+# ---------- Stage P checks. A Halt(code) is FAIL with that code. Any other exception is FAIL (uncertain). ----------
+
+def chk_v1_unit(p):
+    props = sysctl_show(V1_UNIT, ['ActiveState', 'SubState', 'MainPID', 'UnitFileState', 'User', 'Group',
+                                  'EnvironmentFiles', 'ExecStart'])
+    mp = props.get('MainPID')
+    if mp is None:
+        raise Halt('v1_main_pid_unreadable')
+    if mp != '0':
+        raise Halt('v1_main_pid_nonzero')
+    if props.get('ActiveState') not in ('inactive', 'failed'):
+        raise Halt('v1_active_state')
+    if props.get('UnitFileState') not in p['v1_unit_file_states_allowed']:
+        raise Halt('v1_unit_file_state_not_allowed')
+    env_files = re.findall(r'(/[^\s]+)\s*\(ignore_errors=[a-z]+\)', props.get('EnvironmentFiles', ''))
+    if len(env_files) != 1:
+        raise Halt('v1_environment_file_not_unique')
+    m = re.search(r'argv\[\]=([^;]*)', props.get('ExecStart', ''))
+    node = None
+    if m:
+        for tok in m.group(1).split():
+            if tok.startswith('/') and os.path.basename(tok) == 'node':
+                node = tok
+                break
+    if node is None:
+        raise Halt('node_path_not_found')
+    CTX['v1_user'] = props.get('User') or 'root'
+    CTX['v1_group'] = props.get('Group') or CTX['v1_user']
+    CTX['v1_env_file'] = env_files[0]
+    CTX['node'] = node
+    return {'ActiveState': props.get('ActiveState'), 'SubState': props.get('SubState'),
+            'UnitFileState': props.get('UnitFileState'), 'MainPID': '0'}
+
+
+def ancestor_pids():
+    """This process and all of its ancestors (ppid chain, read from /proc/<pid>/stat, up to init).
+    The argument JSON appears in the command lines of these processes, so they are excluded from the scan.
+    Uncertain results (unreadable entries, a cycle, a chain longer than 64, or a daemon among the ancestors) are FAIL.
+    A daemon among the ancestors would mean the tool runs under the daemon itself, which is refused."""
+    found = []
+    seen = set()
+    pid = os.getpid()
+    while pid > 1:
+        if pid in seen:
+            raise Halt('proc_ancestor_cycle')
+        if len(found) >= 64:
+            raise Halt('proc_ancestor_chain_too_long')
+        seen.add(pid)
+        found.append(pid)
+        try:
+            with open(fs('/proc/%d/stat' % pid), 'rb') as f:
+                stat = f.read(4096).decode('utf-8', 'replace')
+            with open(fs('/proc/%d/cmdline' % pid), 'rb') as f:
+                cmd = f.read(65536).decode('utf-8', 'replace')
+            pid = int(stat.rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            raise Halt('proc_ancestor_unreadable')
+        if any(t in cmd for t in ['resident-entry.mjs'] + LISTENER_TOKENS):
+            raise Halt('proc_ancestor_is_daemon')
+    return frozenset(found)
+
+
+def _proc_cmdlines(tokens, exclude=frozenset()):
+    """Yields (pid, cmdline) for processes whose cmdline holds a token. Excluded pids are skipped. Only a vanished
+    process is skipped; an unreadable one is an uncertain result."""
+    for name in os.listdir(fs('/proc')):
+        if not name.isdigit() or int(name) in exclude:
+            continue
+        try:
+            with open(fs('/proc/%s/cmdline' % name), 'rb') as f:
+                cmd = f.read(65536).decode('utf-8', 'replace')
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise Halt('proc_cmdline_unreadable')
+        if any(t in cmd for t in tokens):
+            yield name, cmd
+
+
+def chk_no_process(p):
+    # Primary check: the v1 unit itself. The /proc scan below is a supplement.
+    props = sysctl_show(V1_UNIT, ['MainPID', 'ActiveState'])
+    mp = props.get('MainPID')
+    if mp is None:
+        raise Halt('v1_main_pid_unreadable')
+    if mp != '0':
+        raise Halt('v1_main_pid_nonzero')
+    if props.get('ActiveState') in ('active', 'activating'):
+        raise Halt('v1_unit_active_or_activating')
+    hits = sum(1 for _ in _proc_cmdlines(PROC_TOKENS, ancestor_pids()))
+    if hits:
+        raise Halt('v1_or_listener_process_present')
+    return {'matched_processes': 0}
+
+
+def chk_no_puller(p):
+    rc, out, _ = run(['/usr/bin/systemctl', 'list-unit-files', '--all', '--plain', '--no-legend', '--no-pager'], 60)
+    if rc != 0:
+        raise Halt('unit_universe_unreadable')
+    rc2, out2, _ = run(['/usr/bin/systemctl', 'list-units', '--all', '--plain', '--no-legend', '--no-pager'], 60)
+    if rc2 != 0:
+        raise Halt('unit_universe_unreadable')
+    names = set()
+    for blob in (out, out2):
+        for line in blob.decode('utf-8', 'strict').splitlines():
+            tok = [x for x in line.split() if x not in ('●', '*')]
+            if tok:
+                names.add(tok[0])
+    if len(names) > MAX_UNITS:
+        raise Halt('universe_too_large')
+    if V1_UNIT not in names:
+        raise Halt('v1_unit_not_listed')
+    if NEW_UNIT in names:
+        raise Halt('new_unit_already_exists')
+    listed = sorted(names)
+    referrers = 0
+    for i in range(0, len(listed), CHUNK):
+        batch = listed[i:i + CHUNK]
+        rc3, out3, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p',
+                            'Id,Wants,Requires,Requisite,BindsTo,PartOf,Upholds,WantedBy,RequiredBy,UpheldBy,'
+                            'Triggers,TriggeredBy,Unit', '--'] + batch, 120)
+        if rc3 != 0:
+            raise Halt('unit_show_batch_failed')
+        for block in out3.decode('utf-8', 'strict').split('\n\n'):
+            if not block.strip():
+                continue
+            kv = parse_kv(block)
+            if kv.get('Id') == V1_UNIT:
+                continue
+            for k, v in kv.items():
+                if k == 'Id':
+                    continue
+                if V1_UNIT in re.split(r'[\s,]+', v) or NEW_UNIT in re.split(r'[\s,]+', v):
+                    referrers += 1
+    if referrers:
+        raise Halt('referrer_found')
+    return {'units_seen': len(names), 'referrers': 0}
+
+
+def chk_listener_switch(p):
+    seen = 0
+    for name, _cmd in _proc_cmdlines(LISTENER_TOKENS, ancestor_pids()):
+        seen += 1
+        try:
+            with open(fs('/proc/%s/environ' % name), 'rb') as f:
+                env = dict(x.split('=', 1) for x in f.read(262144).decode('utf-8', 'replace').split('\0') if '=' in x)
+        except OSError:
+            raise Halt('listener_environ_unreadable')
+        if env.get('CONET_VALIDATOR_CL_REWARD_PAYOUT') != '0':
+            raise Halt('listener_payout_switch_not_zero')
+    return {'listener_processes': seen}
+
+
+def chk_v1_env_and_credentials(p):
+    file_names, cred, fmt = read_env_file(CTX['v1_env_file'])
+    rc, _out, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'Environment', V1_UNIT], 30)
+    if rc != 0:
+        raise Halt('v1_environment_unreadable')
+    # Required names are judged from the environment file only: the new unit does not inherit Environment=.
+    missing = [n for n in REQUIRED_ENV if n not in file_names]
+    if missing:
+        raise Halt('v1_required_env_name_missing')
+    if [n for n in FORBIDDEN_ENV if n in file_names]:
+        raise Halt('forbidden_env_name_present')
+    overlap = sorted(file_names & UNIT_SET_KEYS)
+    if overlap:
+        CTX['p05b_names'] = ','.join(overlap)
+        raise Halt('v1_env_overrides_unit_keys')
+    unreviewed = sorted((file_names & DAEMON_READ_KEYS) - set(REQUIRED_ENV) - set(CRED_PATH_ENV)
+                        - {BEACON_KEY} - REVIEWED_V1_ENV_EXTRA)
+    if unreviewed:
+        CTX['p05b_names'] = ','.join(unreviewed)
+        raise Halt('v1_env_daemon_key_not_reviewed')
+    sock = lstat_or_none(p['signer_socket'])
+    if sock is None or not _stat.S_ISSOCK(sock.st_mode):
+        raise Halt('signer_socket_unavailable')
+    facts = {'required_names_present': len(REQUIRED_ENV), 'forbidden_names_present': 0,
+             'p05b_overlap_names': 0, 'p05b_unreviewed_names': 0, 'signer_socket': 'present'}
+    facts.update(check_values(fmt, p))
+    facts.update(check_tls_formats(fmt))
+    for k in CRED_PATH_ENV:
+        if k not in file_names:
+            raise Halt('credential_value_not_in_env_file')
+        val = cred.get(k)
+        if val == NON_PATH or val is None:
+            raise Halt('credential_not_absolute_path')
+        if not val:
+            raise Halt('credential_value_missing')
+        try:
+            st = os.stat(fs(val))
+        except OSError:
+            raise Halt('credential_path_unavailable')
+        mode = _stat.S_IMODE(st.st_mode)
+        if k in ('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY', 'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY') and (mode & 0o077):
+            raise Halt('credential_key_group_or_world_access')
+        facts['cred_' + k] = {'absolute_path': True, 'owner': owner_name(st.st_uid), 'mode': oct(mode)}
+    if cred.get('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY') == cred.get('CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY'):
+        raise Halt('credential_key_and_request_key_identical')
+    cred.clear()
+    return facts
+
+
+def chk_state_mount(p):
+    parent = p['state_dir']
+    while not os.path.exists(fs(parent)):
+        parent = os.path.dirname(parent)
+    rc, out, _ = run(['/usr/bin/findmnt', '-T', fs(parent), '-n', '-o', 'SOURCE,FSTYPE'], 30)
+    if rc != 0:
+        raise Halt('state_mount_unknown')
+    parts = out.decode('utf-8', 'strict').split()
+    if len(parts) < 2:
+        raise Halt('state_mount_unknown')
+    source, fstype = parts[0], parts[1]
+    if fstype.lower() in ('crypto_luks', 'crypt', 'zfs', 'fuse', 'nfs', 'cifs'):
+        raise Halt('state_mount_not_local_plain')
+    if source.startswith('/dev/'):
+        rc2, out2, _ = run(['/usr/bin/lsblk', '-s', '-n', '-o', 'TYPE', source], 30)
+        if rc2 != 0:
+            raise Halt('state_mount_unknown')
+        if 'crypt' in out2.decode('utf-8', 'strict').split():
+            raise Halt('state_mount_encrypted')
+    return {'mount_source_type': fstype}
+
+
+def chk_github(p):
+    """P07: the daemon branch head and the tool repository head, both read from GitHub (ls-remote)."""
+    env = {'GIT_TERMINAL_PROMPT': '0'}
+    rc, out, _ = run(['/usr/bin/git', 'ls-remote', DAEMON_REPO_URL, 'refs/heads/' + DAEMON_BRANCH], 90, env=env)
+    if rc != 0:
+        raise Halt('github_daemon_ls_remote_failed')
+    lines = [x for x in out.decode('utf-8', 'strict').splitlines() if x.strip()]
+    if len(lines) != 1 or lines[0].split()[0] != EXPECTED_COMMIT:
+        raise Halt('github_daemon_head_not_expected_commit')
+    tool_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rc2, head, _ = run(['/usr/bin/git', '-C', tool_root, 'rev-parse', 'HEAD'], 30)
+    if rc2 != 0:
+        raise Halt('tool_head_unreadable')
+    rc3, out3, _ = run(['/usr/bin/git', 'ls-remote', TOOL_REPO_URL, 'refs/heads/' + TOOL_BRANCH], 90, env=env)
+    if rc3 != 0:
+        raise Halt('github_tool_ls_remote_failed')
+    tlines = [x for x in out3.decode('utf-8', 'strict').splitlines() if x.strip()]
+    if len(tlines) != 1 or tlines[0].split()[0] != head.decode('utf-8', 'strict').strip():
+        raise Halt('github_tool_head_differs_from_clone')
+    return {'daemon_head_matches_commit': True, 'tool_head_matches_clone': True}
+
+
+def chk_absent_paths(p):
+    state_dir = p['state_dir']
+    state_file = p['state_file']
+    fence = p['projection_file'] + '.fence'
+    lockdir = state_dir + '/.' + os.path.basename(state_file) + '.claim-writer-lock'
+    listed = [state_dir, state_file, state_file + '.stop-audit.jsonl', state_file + '.unresolved.jsonl',
+              p['projection_file'], fence, lockdir, p['lease_file'], release_root(p), UNIT_PATH, DROPIN,
+              '/usr/lib/systemd/system/' + NEW_UNIT, '/run/systemd/system/' + NEW_UNIT, p['challenge_socket']]
+    for path in listed:
+        if not absent(path):
+            raise Halt('path_must_be_absent')
+    if release_root(p) in p['excluded_release_names']:
+        raise Halt('release_name_excluded')
+    return {'checked': len(listed)}
+
+
+def chk_parent_dirs(p):
+    for path in (p['projection_file'], p['lease_file']):
+        st = lstat_or_none(os.path.dirname(path))
+        if st is None or not _stat.S_ISDIR(st.st_mode):
+            raise Halt('parent_dir_missing')
+    st = lstat_or_none(os.path.dirname(p['state_dir']))
+    if st is None or not _stat.S_ISDIR(st.st_mode):
+        raise Halt('state_parent_missing')
+    st = lstat_or_none(p['releases_root'])
+    if st is None or not _stat.S_ISDIR(st.st_mode):
+        raise Halt('releases_root_missing')
+    return {'parents': 'present'}
+
+
+def chk_tools(p):
+    versions = {}
+    node = CTX['node']
+    if not os.access(fs(node), os.X_OK):
+        raise Halt('node_not_executable')
+    for name, argv in (('node', [node, '--version']), ('flock', ['/usr/bin/flock', '--version']),
+                       ('sha256sum', ['/usr/bin/sha256sum', '--version']), ('git', ['/usr/bin/git', '--version']),
+                       ('runuser', ['/usr/sbin/runuser', '--version']), ('findmnt', ['/usr/bin/findmnt', '--version'])):
+        rc, out, _ = run(argv, 30)
+        if rc != 0:
+            raise Halt('tool_missing_%s' % name)
+        versions[name] = out.decode('utf-8', 'replace').strip().splitlines()[0][:80] if out else ''
+    npm = os.path.join(os.path.dirname(node), 'npm')
+    if not os.access(fs(npm), os.X_OK):
+        raise Halt('npm_missing_next_to_node')
+    CTX['npm'] = npm
+    return versions
+
+
+def _rpc(url, method, params):
+    body = _json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode()
+    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(req, timeout=RPC_TIMEOUT) as r:
+        data = _json.loads(r.read(1048576).decode('utf-8', 'strict'))
+    if 'error' in data or 'result' not in data:
+        raise Halt('rpc_error')
+    return data['result']
+
+
+def _chain_check(url, p):
+    if int(_rpc(url, 'eth_chainId', []), 16) != CHAIN_ID:
+        raise Halt('chain_id_mismatch')
+    head = int(_rpc(url, 'eth_blockNumber', []), 16)
+    code = _rpc(url, 'eth_getCode', [VDR, hex(head)])
+    if not isinstance(code, str) or code in ('', '0x', '0x0'):
+        raise Halt('vdr_code_empty')
+    try:
+        raw_code = bytes.fromhex(code[2:])
+    except ValueError:
+        raise Halt('vdr_code_not_hex')
+    digest = hashlib.sha256(raw_code).hexdigest()
+    if not p['vdr_code_sha256_expected'] or digest != p['vdr_code_sha256_expected']:
+        raise Halt('vdr_code_hash_mismatch')
+    slot = _rpc(url, 'eth_getStorageAt', [VDR, IMPL_SLOT, hex(head)])
+    if not isinstance(slot, str) or not re.fullmatch(r'0x[0-9a-fA-F]{64}', slot):
+        raise Halt('impl_slot_unreadable')
+    impl = '0x' + slot[-40:].lower()
+    if impl != '0x' + p['vdr_impl_expected'].lower():
+        raise Halt('vdr_impl_mismatch')
+    return {'block': head, 'code_bytes_sha256': digest, 'impl': impl}
+
+
+def chk_chain(p):
+    """P11: the local node first. A valid local result is used as it is. The public endpoints are tried in order
+    only when the local query fails or does not verify. Only the failure category is recorded."""
+    sources = [('local', p['local_rpc_url']), ('rpc1', RPC_PRIMARY), ('publicrpc', RPC_BACKUP)]
+    failures = []
+    for source, url in sources:
+        try:
+            res = _chain_check(url, p)
+        except Halt as h:
+            failures.append((source, h.code))
+            continue
+        except Exception as exc:
+            failures.append((source, 'exception_' + type(exc).__name__))
+            continue
+        out = {'rpc_source': source, 'chain_id': CHAIN_ID}
+        out.update(res)
+        out['failed_sources'] = [name for name, _ in failures]
+        out['local_failure_category'] = failures[0][1] if failures and failures[0][0] == 'local' else None
+        out['hash_basis'] = 'sha256_of_getCode_bytes_not_keccak'
+        return out
+    raise Halt('chain_all_sources_failed')
+
+
+def _beacon_get(url):
+    """One GET with no proxy. Returns (status, body bytes). Test seam for the beacon probe."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(urllib.request.Request(url, method='GET'), timeout=BEACON_PROBE_TIMEOUT) as r:
+        return r.status, r.read(65536)
+
+
+def chk_beacon(p):
+    """P12: one read-only GET of the version endpoint at the effective beacon address. Output is a boolean and
+    the elapsed time only. The response body is read, parsed and dropped."""
+    url = CTX.get('beacon_url') or p['local_beacon_url']
+    if not is_loopback_url(url):
+        raise Halt('beacon_url_not_loopback')
+    started = time.monotonic()
+    try:
+        status, body = _beacon_get(url.rstrip('/') + '/eth/v1/node/version')
+        _json.loads(body.decode('utf-8', 'strict'))
+        ok = status == 200
+    except Exception:
+        ok = False
+    elapsed = int((time.monotonic() - started) * 1000)
+    if not ok:
+        raise Halt('beacon_probe_failed')
+    return {'beacon_probe': True, 'elapsed_ms': elapsed}
+
+
+P_CHECKS = [
+    ('P01', 'v1 unit state', 'P01', chk_v1_unit), ('P02', 'no v1 or listener process', 'P02', chk_no_process),
+    ('P03', 'no unit pulls v1 or new unit', 'P03', chk_no_puller),
+    ('P04', 'listener payout switch is 0', 'P04', chk_listener_switch),
+    ('P05', 'v1 env names and credential paths', 'P05', chk_v1_env_and_credentials),
+    ('P06', 'state dir mount is local plain', 'P06', chk_state_mount),
+    ('P07', 'GitHub: daemon head and tool head', 'P07', chk_github),
+    ('P08', 'new paths absent', 'P08', chk_absent_paths),
+    ('P09', 'parent directories present', 'P09', chk_parent_dirs),
+    ('P10', 'runtime tools present', 'P10', chk_tools),
+    ('P11', 'chain read-only check, local node first', 'P11', chk_chain),
+    ('P12', 'beacon read-only probe', 'P12', chk_beacon),
+]
+
+
+def validate_params(raw):
+    if not isinstance(raw, dict) or set(raw) != PARAM_KEYS:
+        raise Halt('params_keys_invalid')
+    if raw['stage'] not in ('P', 'B'):
+        raise Halt('params_stage_invalid')
+    if not re.fullmatch(r'cl-fresh-[0-9a-f]{8}', str(raw['release_name'])):
+        raise Halt('params_release_name_invalid')
+    if not isinstance(raw['excluded_release_names'], list) or not all(isinstance(x, str) for x in raw['excluded_release_names']):
+        raise Halt('params_excluded_names_invalid')
+    gid = raw['projection_gid']
+    if not isinstance(gid, int) or isinstance(gid, bool) or gid < 1:
+        raise Halt('params_projection_gid_invalid')
+    for k in ('releases_root', 'state_dir', 'state_file', 'lease_file', 'projection_file', 'challenge_socket',
+              'signer_socket'):
+        v = raw[k]
+        if not isinstance(v, str) or not v.startswith('/') or '..' in v.split('/') or '\n' in v or len(v) > 255:
+            raise Halt('params_path_invalid')
+    check_approval(raw)
+    if not is_loopback_url(raw['local_rpc_url']) or not is_loopback_url(raw['local_beacon_url']):
+        raise Halt('params_local_endpoint_not_loopback')
+    if not isinstance(raw['key_array_expected'], str) or not raw['key_array_expected']:
+        raise Halt('params_key_array_invalid')
+    if not raw['state_file'].startswith(raw['state_dir'] + '/'):
+        raise Halt('params_state_file_outside_state_dir')
+    if not isinstance(raw['v1_unit_file_states_allowed'], list) or not raw['v1_unit_file_states_allowed']:
+        raise Halt('params_unit_states_invalid')
+    if raw['vdr_code_sha256_expected'] is not None and not re.fullmatch(r'[0-9a-f]{64}', raw['vdr_code_sha256_expected']):
+        raise Halt('params_code_hash_invalid')
+    if not isinstance(raw['vdr_impl_expected'], str) or not re.fullmatch(r'(0x)?[0-9a-fA-F]{40}', raw['vdr_impl_expected']):
+        raise Halt('params_impl_invalid')
+    v1 = raw['v1_unit']
+    if not isinstance(v1, str) or not re.fullmatch(r'[A-Za-z0-9@._-]{1,128}\.service', v1) or v1 == NEW_UNIT:
+        raise Halt('params_v1_unit_invalid')
+    br = raw['daemon_branch']
+    if not isinstance(br, str) or not re.fullmatch(r'[A-Za-z0-9._/-]{1,200}', br) or '..' in br or br.startswith('/'):
+        raise Halt('params_daemon_branch_invalid')
+    global V1_UNIT, PROC_TOKENS, DAEMON_BRANCH
+    V1_UNIT = v1
+    PROC_TOKENS = ['resident-entry.mjs', v1[:-len('.service')]]
+    DAEMON_BRANCH = br
+    return raw
+
+
+def check_approval(raw):
+    """approval_ref must be CL-R6-P-<UTC> for stage P or CL-R6-B-<UTC> for stage B (UTC YYYYMMDDTHHMMZ)."""
+    ref = raw.get('approval_ref')
+    m = APPROVAL_RE.fullmatch(ref) if isinstance(ref, str) else None
+    if not m:
+        raise Halt('params_approval_ref_invalid')
+    try:
+        time.strptime(m.group(2), '%Y%m%dT%H%MZ')
+    except ValueError:
+        raise Halt('params_approval_ref_invalid')
+    if m.group(1) != raw['stage']:
+        raise Halt('params_approval_stage_mismatch')
+
+
+def params_binding(raw):
+    """Hash of the parameters that must match between the stage P receipt and stage B."""
+    keep = {k: v for k, v in raw.items() if k not in BINDING_EXCLUDED}
+    return hashlib.sha256(_json.dumps(keep, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def as_user(user, argv):
+    if user == 'root':
+        return argv
+    return ['/usr/sbin/runuser', '-u', user, '--'] + argv
+
+
+def stage_p(p, steps):
+    facts = {}
+    for sid, name, cap_key, fn in P_CHECKS:
+        try:
+            if BUDGET is not None and BUDGET.end - time.monotonic() <= 0:
+                raise Halt('budget_exhausted')
+            facts[sid] = fn(p)
+            steps.append({'id': sid, 'name': name, 'result': 'PASS'})
+        except Halt as h:
+            entry = {'id': sid, 'name': name, 'result': 'FAIL', 'reason': h.code}
+            if h.code in ('v1_env_overrides_unit_keys', 'v1_env_daemon_key_not_reviewed'):
+                entry['key_names'] = CTX.get('p05b_names', '')
+            steps.append(entry)
+            return facts, False
+        except Exception as exc:  # any unexpected error is an uncertain result: FAIL, type name only
+            steps.append({'id': sid, 'name': name, 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__})
+            return facts, False
+    return facts, True
+
+
+def write_exclusive(path, data, mode, uid, gid):
+    fd = os.open(fs(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.write(fd, data)
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def stage_b(p, steps, facts):
+    """Installs and starts the unit. A Halt stops in place; the one-shot drop-in is removed by the caller."""
+    import pwd
+    import grp
+    user, group = CTX['v1_user'], CTX['v1_group']
+    uid = pwd.getpwnam(user).pw_uid if user != 'root' else 0
+    gid = grp.getgrnam(group).gr_gid if group != 'root' else 0
+    rroot = release_root(p)
+    src = rroot + '/src'
+    pkg_src = src + '/' + PKG_REL
+    env_home = {'HOME': fs(rroot)}
+    # B1: clone the daemon repository and check out the frozen commit
+    os.mkdir(fs(rroot), 0o750)
+    os.chown(fs(rroot), uid, gid)
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', 'clone', '--no-checkout', '--branch', DAEMON_BRANCH,
+                                  DAEMON_REPO_URL, fs(src)]), 240, env={'GIT_TERMINAL_PROMPT': '0', 'HOME': fs(rroot)})
+    if rc != 0:
+        raise Halt('B1_clone_failed')
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'checkout', '--detach', EXPECTED_COMMIT]), 120, env=env_home)
+    rc2, head, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'rev-parse', 'HEAD']), 30, env=env_home)
+    if rc != 0 or head.decode().strip() != EXPECTED_COMMIT:
+        raise Halt('B1_head_mismatch')
+    rc3, dirty, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'status', '--porcelain']), 60, env=env_home)
+    if rc3 != 0 or dirty.strip():
+        raise Halt('B1_worktree_dirty')
+    steps.append({'id': 'B1', 'name': 'clone at frozen commit', 'result': 'PASS'})
+    # B2: clean dependency tree from the lock file
+    nm_src = rroot + '/nm-src'
+    os.mkdir(fs(nm_src), 0o750)
+    os.chown(fs(nm_src), uid, gid)
+    for f in ('package.json', 'package-lock.json'):
+        shutil.copy(fs(src + '/' + f), fs(nm_src + '/' + f))
+        os.chown(fs(nm_src + '/' + f), uid, gid)
+    rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--no-audit', '--no-fund']), 600,
+                   env={'HOME': fs(rroot), 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=fs(nm_src))
+    if rc != 0:
+        raise Halt('B2_npm_ci_failed')
+    steps.append({'id': 'B2', 'name': 'npm ci from lock file', 'result': 'PASS'})
+    # B3: frozen-source check on a full archive written to a file (no capture buffer), extracted, then checked
+    export = rroot + '/export'
+    archive = rroot + '/frozen.tar'
+    os.mkdir(fs(export), 0o750)
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'archive', '--output', fs(archive), EXPECTED_COMMIT]),
+                   120, env=env_home)
+    if rc != 0:
+        raise Halt('B3_archive_failed')
+    rc, _, _ = run(['/usr/bin/tar', '-x', '-f', fs(archive), '-C', fs(export)], 120)
+    if rc != 0:
+        raise Halt('B3_extract_failed')
+    gate_log = rroot + '/frozen-gate.log'
+    rc = run_to_file(as_user(user, [CTX['node'], fs(export + '/' + GATE_REL), fs(export), '--work', fs(rroot + '/frozen-work')]),
+                     120, fs(gate_log))
+    with open(fs(gate_log), 'rb') as f:
+        gate_out = f.read()
+    if rc != 0 or b'RESULT PASS' not in gate_out:
+        raise Halt('B3_frozen_source_check_not_pass')
+    steps.append({'id': 'B3', 'name': 'frozen-source QA check PASS', 'result': 'PASS'})
+    # B4: build twice from the same clone; output and build logs go to files
+    outs = []
+    for tag in ('out1', 'out2'):
+        out_dir = rroot + '/' + tag
+        os.mkdir(fs(out_dir), 0o750)
+        os.chown(fs(out_dir), uid, gid)
+        log = rroot + '/build-' + tag + '.log'
+        rc = run_to_file(as_user(user, ['/bin/bash', PKG_REL + '/build.sh']), 420, fs(log),
+                         env={'HOME': fs(rroot), 'OUT': fs(out_dir), 'NM': fs(nm_src + '/node_modules'),
+                              'VERIFY_NWS': '1', 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'},
+                         cwd=fs(src))
+        with open(fs(log), 'rb') as f:
+            text = f.read()
+        if rc != 0 or b'REPRODUCED:' not in text:
+            raise Halt('B4_build_not_reproduced_%s' % tag)
+        outs.append(out_dir + '/cl-payout-v2')
+    if tree_hash(fs(outs[0])) != tree_hash(fs(outs[1])):
+        raise Halt('B4_two_builds_differ')
+    steps.append({'id': 'B4', 'name': 'build twice, trees equal', 'result': 'PASS'})
+    # B5: promote the built package; dependencies move beside it so runtime module resolution finds them
+    pkg = rroot + '/cl-payout-v2'
+    shutil.copytree(fs(outs[0]), fs(pkg), symlinks=True)
+    facts['package_tree_sha256'] = tree_hash(fs(pkg))
+    os.rename(fs(nm_src + '/node_modules'), fs(pkg + '/node_modules'))
+    shutil.copy(fs(src + '/' + MANIFEST_REL), fs(pkg + '/MANIFEST.expected.sha256'))
+    rc, _, _ = run(['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], 300, cwd=fs(pkg))
+    if rc != 0:
+        raise Halt('B5_manifest_check_failed')
+    steps.append({'id': 'B5', 'name': 'package promoted, manifest OK', 'result': 'PASS'})
+    # B6: state dir (0700) and lease file (0640, group = projection gid)
+    os.mkdir(fs(p['state_dir']), 0o700)
+    os.chown(fs(p['state_dir']), uid, gid)
+    os.chmod(fs(p['state_dir']), 0o700)
+    CTX['state_dir_created'] = True
+    write_exclusive(p['lease_file'], b'', 0o640, uid, p['projection_gid'])
+    CTX['lease_created'] = True
+    steps.append({'id': 'B6', 'name': 'state dir and lease created', 'result': 'PASS'})
+    # B7: unit from the template in the pinned daemon source. Credentials are referenced in place, not copied.
+    with open(fs(src + '/' + TEMPLATE_REL), 'r', encoding='utf-8') as f:
+        tpl = f.read()
+    unit = tpl.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
+    unit = unit.replace('<PACKAGE_DIR>', pkg).replace('<ENV_FILE>', CTX['v1_env_file'])
+    unit = unit.replace('<RELEASE_MANIFEST>', pkg + '/MANIFEST.expected.sha256')
+    unit = unit.replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
+    extra = ('Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT=1\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE=%s\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE=%s\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION=%s\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID=%d\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET=%s\n'
+             'Environment=CONET_VALIDATOR_DEPOSIT_REDEEM=%s\n'
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK=%d\n') % (
+        p['state_file'], p['lease_file'], p['projection_file'], p['projection_gid'], p['challenge_socket'],
+        VDR, DEPLOY_BLOCK)
+    unit = unit.replace('EnvironmentFile=' + CTX['v1_env_file'] + '\n',
+                        'EnvironmentFile=' + CTX['v1_env_file'] + '\n' + extra)
+    if re.search(r'<[A-Z_]+>', unit) or 'EnvironmentFile=' not in unit or extra not in unit:
+        raise Halt('B7_unit_render_incomplete')
+    write_exclusive(UNIT_PATH, unit.encode(), 0o644, ROOT_OWNER[0], ROOT_OWNER[1])
+    CTX['unit_installed'] = True
+    if not os.path.isdir(fs(DROPIN_DIR)):
+        os.mkdir(fs(DROPIN_DIR), 0o755)
+        CTX['dropin_dir_created'] = True
+    drop = '[Service]\nEnvironment=CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B=%d\n' % FRESH_B
+    CTX['dropin_sha'] = hashlib.sha256(drop.encode()).hexdigest()
+    CTX['dropin_installed'] = True
+    write_exclusive(DROPIN, drop.encode(), 0o644, ROOT_OWNER[0], ROOT_OWNER[1])
+    steps.append({'id': 'B7', 'name': 'unit and one-shot drop-in written', 'result': 'PASS'})
+    # B8: reload and read back (not enabled, Restart=no, SendSIGKILL=no)
+    rc, _, _ = run(['/usr/bin/systemctl', 'daemon-reload'], 60)
+    if rc != 0:
+        raise Halt('B8_daemon_reload_failed')
+    rb = sysctl_show(NEW_UNIT, ['UnitFileState', 'FragmentPath', 'User', 'Group', 'Restart', 'SendSIGKILL',
+                                'TimeoutStopUSec', 'DropInPaths'])
+    if rb.get('UnitFileState') not in ('static', 'disabled') or rb.get('Restart') != 'no' or rb.get('SendSIGKILL') != 'no':
+        raise Halt('B8_readback_unit_fields')
+    if rb.get('User') != user or rb.get('Group') != group or DROPIN not in rb.get('DropInPaths', ''):
+        raise Halt('B8_readback_identity_or_dropin')
+    with open(fs(DROPIN), 'rb') as f:
+        if hashlib.sha256(f.read()).hexdigest() != CTX['dropin_sha']:
+            raise Halt('B8_dropin_content_changed')
+    steps.append({'id': 'B8', 'name': 'daemon-reload and readback', 'result': 'PASS'})
+    # B9: pre-start check, fence and writer lock absent
+    lock = p['state_dir'] + '/.' + os.path.basename(p['state_file']) + '.claim-writer-lock'
+    if not absent(p['projection_file'] + '.fence') or not absent(lock):
+        raise Halt('B9_fence_or_lock_present_before_start')
+    steps.append({'id': 'B9', 'name': 'pre-start fence and lock absent', 'result': 'PASS'})
+    return pkg
+
+
+def start_and_readback(p, steps, facts):
+    rc, _, _ = run(['/usr/bin/systemctl', 'start', NEW_UNIT], 120)
+    facts['start_rc'] = rc
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        sleep(5)
+        st = sysctl_show(NEW_UNIT, ['ActiveState'])
+        if st.get('ActiveState') in ('failed', 'inactive') or os.path.exists(fs(p['state_file'])):
+            break
+    sleep(20)
+    st = sysctl_show(NEW_UNIT, ['ActiveState', 'SubState', 'Result', 'ExecMainStatus'])
+    facts['unit_state'] = {k: st.get(k) for k in ('ActiveState', 'SubState', 'Result', 'ExecMainStatus')}
+    if st.get('ActiveState') != 'active':
+        raise Halt('B10_unit_not_active_after_window')
+    rc, jr, _ = run(['/usr/bin/journalctl', '-u', NEW_UNIT, '-n', '400', '--no-pager', '-o', 'cat'], 60)
+    text = jr.decode('utf-8', 'replace') if rc == 0 else ''
+    if rc != 0:
+        raise Halt('B10_journal_unreadable')
+    counts = {tok: text.count(tok) for tok in SIGNER_CALL_TOKENS}
+    facts['journal_signer_counts'] = counts
+    if any(counts.values()):
+        raise Halt('B10_signer_call_in_journal')
+    facts['journal'] = {'fresh_start_b_seen': 'fresh_start_b' in text,
+                        'catchup_b_seen': 'catchupB=%d' % FRESH_B in text,
+                        'refusal_marker_seen': 'refusing to start' in text or 'configuration refused' in text}
+    facts['state_file_present'] = os.path.exists(fs(p['state_file']))
+    if not facts['state_file_present']:
+        raise Halt('B10_state_file_absent_after_start')
+    with open(fs(p['state_file']), 'r', encoding='utf-8') as f:
+        raw = f.read()
+    doc = _json.loads(raw)
+    facts['state'] = {'version': doc.get('version'), 'catchup_block': (doc.get('catchupPaidThrough') or {}).get('block')}
+    if doc.get('version') != 3 or facts['state']['catchup_block'] != FRESH_B:
+        raise Halt('B10_state_not_v3_at_fresh_b')
+    if doc.get('settleIntents'):
+        raise Halt('B10_settle_intents_not_empty')
+    if re.search(r'"(txHash|transactionHash)"\s*:\s*"0x[0-9a-fA-F]{64}"', raw):
+        raise Halt('B10_payment_tx_hash_present')
+    steps.append({'id': 'B10', 'name': 'first start readback', 'result': 'PASS'})
+    row = startup_audit(p)
+    facts['startup_audit'] = None if row is None else {'stateSource': row.get('stateSource'),
+                                                        'catchupB': row.get('catchupB'), 'stop': row.get('stop')}
+    if row is None:
+        raise Halt('B10_startup_audit_row_absent')
+    if row.get('stateSource') != 'fresh_start_b' or row.get('catchupB') != FRESH_B or row.get('stop') is not True:
+        raise Halt('B10_startup_receipt_mismatch')
+    if row.get('intents') != {}:
+        raise Halt('B10_intents_present_after_start')
+    proj = fs(p['projection_file'])
+    if not os.path.exists(proj):
+        raise Halt('B10b_projection_absent')
+    with open(proj, 'r', encoding='utf-8') as f:
+        pdoc = _json.loads(f.read())
+    if (pdoc.get('signerControl') or {}).get('stop') is not True:
+        raise Halt('B10b_projection_not_stop')
+    steps.append({'id': 'B10b', 'name': 'STOP projection reads stop=true', 'result': 'PASS'})
+    steps.append({'id': 'B10a', 'name': 'startup receipt: fresh_start_b, catchupB, STOP, no intents', 'result': 'PASS'})
+
+
+def startup_audit(p):
+    """Last startup.stop row of the stop-audit file (the daemon's own startup receipt)."""
+    path = fs(p['state_file'] + '.stop-audit.jsonl')
+    if not os.path.exists(path):
+        return None
+    rows = []
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(_json.loads(line))
+            except ValueError:
+                continue
+    starts = [x for x in rows if isinstance(x, dict) and x.get('event') == 'startup.stop']
+    return starts[-1] if starts else None
+
+
+def fence_present(p):
+    return not absent(p['projection_file'] + '.fence')
+
+
+def cleanup_dropin(steps, facts):
+    """Removes only the drop-in this tool wrote (hash checked). Always attempted after a start or a halt."""
+    try:
+        if os.path.exists(fs(DROPIN)):
+            with open(fs(DROPIN), 'rb') as f:
+                if hashlib.sha256(f.read()).hexdigest() != CTX.get('dropin_sha'):
+                    raise Halt('B11_dropin_changed_not_removed')
+            os.remove(fs(DROPIN))
+        rc, _, _ = run(['/usr/bin/systemctl', 'daemon-reload'], 60)
+        if rc != 0:
+            raise Halt('B11_daemon_reload_failed')
+        rb = sysctl_show(NEW_UNIT, ['DropInPaths'])
+        if DROPIN in rb.get('DropInPaths', '') or os.path.exists(fs(DROPIN)):
+            raise Halt('B11_dropin_still_present')
+        CTX['dropin_cleaned'] = True
+        steps.append({'id': 'B11', 'name': 'one-shot drop-in removed and read back', 'result': 'PASS'})
+    except Halt as h:
+        steps.append({'id': 'B11', 'name': 'one-shot drop-in removal', 'result': 'FAIL', 'reason': h.code})
+        facts['dropin_left_in_place'] = os.path.exists(fs(DROPIN))
+    except Exception as exc:
+        steps.append({'id': 'B11', 'name': 'one-shot drop-in removal', 'result': 'FAIL',
+                      'reason': 'uncertain_%s' % type(exc).__name__})
+        facts['dropin_left_in_place'] = True
+
+
+def residue(p):
+    """Paths that may remain after a halt. Reported in the receipt so that cleanup can be checked."""
+    left = {'release_root': os.path.exists(fs(release_root(p))), 'state_dir': os.path.exists(fs(p['state_dir'])),
+            'lease_file': os.path.exists(fs(p['lease_file'])), 'unit_file': os.path.exists(fs(UNIT_PATH)),
+            'dropin_file': os.path.exists(fs(DROPIN))}
+    return left
+
+
+def run_stage(p, steps, facts):
+    """Returns (verdict, exit code)."""
+    facts_p, ok = stage_p(p, steps)
+    facts.update(facts_p)
+    if p['stage'] == 'P':
+        return ('PASS', 0) if ok else ('FAIL', 1)
+    if not ok:
+        return 'FAIL', 1
+    try:
+        stage_b(p, steps, facts)
+        start_and_readback(p, steps, facts)
+        started_ok = True
+    except Halt as h:
+        started_ok = False
+        steps.append({'id': 'B-HALT', 'result': 'FAIL', 'reason': h.code})
+    except Exception as exc:
+        started_ok = False
+        steps.append({'id': 'B-HALT', 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__})
+    if CTX.get('dropin_installed') or fence_present(p):
+        try:
+            if fence_present(p):
+                steps.append({'id': 'B-FENCE', 'result': 'FAIL', 'reason': 'fence_residual_not_deleted'})
+                facts['fence_residual'] = True
+                run(['/usr/bin/systemctl', 'stop', NEW_UNIT], B_CAP['FENCE_STOP'])
+        except Exception as exc:
+            steps.append({'id': 'B-FENCE', 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__})
+    cleanup_dropin(steps, facts)
+    if started_ok and CTX.get('dropin_cleaned') and not facts.get('fence_residual'):
+        return 'PASS', 0
+    facts['residue'] = residue(p)
+    return 'HALTED_IN_PLACE', 3
+
+
+def _summary(facts):
+    keep = {}
+    for k, v in facts.items():
+        if isinstance(v, (str, int, bool)) or v is None:
+            keep[k] = v
+        elif isinstance(v, dict):
+            keep[k] = {kk: vv for kk, vv in v.items() if isinstance(vv, (str, int, bool, type(None), dict))}
+    return keep
+
+
+def _on_term(signum, frame):
+    raise Halt('terminated')
+
+
+def main(argv):
+    global BUDGET
+    if len(argv) != 2:
+        print(_json.dumps({'schema': SCHEMA, 'tool_rev': TOOL_REV, 'verdict': 'FAIL', 'reason': 'usage'}))
+        return 1
+    signal.signal(signal.SIGTERM, _on_term)
+    raw = None
+    try:
+        raw = _json.loads(argv[1])
+        p = validate_params(raw)
+    except Halt as h:
+        print(_json.dumps({'schema': SCHEMA, 'tool_rev': TOOL_REV, 'verdict': 'FAIL', 'reason': h.code}))
+        return 1
+    except Exception:
+        print(_json.dumps({'schema': SCHEMA, 'tool_rev': TOOL_REV, 'verdict': 'FAIL', 'reason': 'params_unparseable'}))
+        return 1
+    steps, facts = [], {}
+    stage = p['stage']
+    BUDGET = Budget(B_BUDGET if stage == 'B' else P_BUDGET)
+    try:
+        verdict, rc = run_stage(p, steps, facts)
+    except Halt as h:
+        verdict, rc = ('HALTED_IN_PLACE', 3) if stage == 'B' and CTX.get('unit_installed') else ('FAIL', 1)
+        steps.append({'id': 'HALT', 'result': 'FAIL', 'reason': h.code})
+    except Exception as exc:
+        verdict, rc = ('HALTED_IN_PLACE', 3) if stage == 'B' and CTX.get('unit_installed') else ('FAIL', 1)
+        steps.append({'id': 'EXC', 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__})
+    if CTX.get('dropin_installed') and not CTX.get('dropin_cleaned'):
+        cleanup_dropin(steps, facts)
+    out = {'schema': SCHEMA, 'tool_rev': TOOL_REV, 'stage': stage, 'verdict': verdict,
+           'release_name': p['release_name'], 'state_file': p['state_file'],
+           'params_binding': params_binding(p), 'budget_seconds': BUDGET_SECONDS(stage),
+           'steps': steps, 'facts': _summary(facts)}
+    print(_json.dumps(out, sort_keys=True, separators=(',', ':')))
+    return rc
+
+
+def BUDGET_SECONDS(stage):
+    return B_BUDGET if stage == 'B' else P_BUDGET
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
