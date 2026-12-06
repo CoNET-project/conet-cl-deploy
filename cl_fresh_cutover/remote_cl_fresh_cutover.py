@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.4'
+TOOL_REV = 'r6.3.5'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -152,6 +152,10 @@ UNIT_SET_KEYS = frozenset([
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK', 'CONET_VALIDATOR_DEPOSIT_REDEEM',
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B',
 ])
+# r6.3.5: CONET_CLAIM_BOOT_ID is the boot identity of the present boot. The v1 unit gets it through %b because it
+# sets ProcSubset=pid. The new unit does not set ProcSubset=pid and the daemon reads the kernel's boot_id, so the
+# value is ignored: not copied, not checked, never printed. B7 refuses a unit that sets ProcSubset=pid.
+V1_ONLY_IGNORED_ENV = frozenset(['CONET_CLAIM_BOOT_ID'])
 # Daemon-read names that v1 Environment= may carry only after a reviewed tool revision. Empty at r6.3.
 REVIEWED_V1_ENV_EXTRA = frozenset()
 FORBIDDEN_ENV = ['CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE',
@@ -704,7 +708,8 @@ def chk_v1_env_and_credentials(p):
         raise Halt('signer_socket_unavailable')
     if env['CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET'] != p['signer_socket']:
         raise Halt('signer_socket_env_mismatch')
-    unreviewed = sorted((names & DAEMON_READ_KEYS) - COPY_KEYS - UNIT_SET_KEYS - REVIEWED_V1_ENV_EXTRA)
+    unreviewed = sorted((names & DAEMON_READ_KEYS) - COPY_KEYS - UNIT_SET_KEYS - V1_ONLY_IGNORED_ENV
+                        - REVIEWED_V1_ENV_EXTRA)
     if unreviewed:
         CTX['p05b_names'] = ','.join(unreviewed)
         raise Halt('v1_env_daemon_key_not_reviewed')
@@ -1187,6 +1192,10 @@ def stage_b(p, steps, facts):
         raise Halt('B7_unit_render_incomplete')
     if unit.count('Environment=') != len(env_lines) + len(extra.split('\n')) + tpl.count('Environment='):
         raise Halt('B7_unit_render_incomplete')
+    # r6.3.5: a unit with ProcSubset=pid needs CONET_CLAIM_BOOT_ID, which this tool does not pass; the daemon would
+    # refuse to start (CLAIM_WRITER_BOOT_ID_UNAVAILABLE). Checked per line, ignoring case and surrounding spaces.
+    if any(re.sub(r'\s*=\s*', '=', ln.strip()).lower() == 'procsubset=pid' for ln in unit.split('\n')):
+        raise Halt('B7_template_procsubset_pid')
     write_exclusive(UNIT_PATH, unit.encode(), 0o644, ROOT_OWNER[0], ROOT_OWNER[1])
     CTX['unit_installed'] = True
     if not os.path.isdir(fs(DROPIN_DIR)):
