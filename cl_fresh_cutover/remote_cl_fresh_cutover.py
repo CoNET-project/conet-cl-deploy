@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.1'
+TOOL_REV = 'r6.3.2'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -507,6 +507,63 @@ def chk_no_process(p):
     return {'matched_processes': 0}
 
 
+# r6.3.2: template units (name contains "@.", e.g. "getty@.service") cannot be shown by systemctl show
+# (systemd 259 rejects them and the whole batch fails). They are read with systemctl cat instead, and their
+# dependency lines are matched against the two units under test. A "%" specifier in a dependency token is read
+# as a wildcard, so a token that could name either unit counts as a referrer (fail closed).
+TEMPLATE_RE = re.compile(r'[^@\s/]+@\.[^@\s/]+')
+SHOW_PULL_PROPS = ('Id,Wants,Requires,Requisite,BindsTo,PartOf,Upholds,WantedBy,RequiredBy,UpheldBy,'
+                   'Triggers,TriggeredBy,Unit')
+TEMPLATE_PULL_KEYS = frozenset(['Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Upholds', 'WantedBy',
+                                'RequiredBy', 'UpheldBy', 'Triggers', 'TriggeredBy', 'Unit', 'Also'])
+
+
+def _unit_text_logical_lines(text):
+    logical = []
+    buf = None
+    for raw in text.splitlines():
+        piece = raw.strip()
+        if buf is not None:
+            piece = buf + ' ' + piece
+            buf = None
+        if piece.endswith('\\'):
+            buf = piece[:-1].rstrip()
+            continue
+        logical.append(piece)
+    if buf is not None:
+        logical.append(buf)
+    return logical
+
+
+def _template_dep_tokens(text):
+    for line in _unit_text_logical_lines(text):
+        if not line or line[0] in '#;' or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key = key.strip()
+        if key not in TEMPLATE_PULL_KEYS:
+            continue
+        for tok in re.split(r'[\s,]+', value.strip()):
+            if tok:
+                yield tok.lstrip('-!')
+
+
+def _token_may_name(token, unit):
+    if '%' not in token:
+        return token == unit
+    parts = re.split(r'%[A-Za-z%]', token)
+    return re.fullmatch('.*'.join(re.escape(x) for x in parts), unit) is not None
+
+
+def _template_referrers(text):
+    hits = 0
+    for tok in _template_dep_tokens(text):
+        for unit in (V1_UNIT, NEW_UNIT):
+            if _token_may_name(tok, unit):
+                hits += 1
+    return hits
+
+
 def chk_no_puller(p):
     rc, out, _ = run(['/usr/bin/systemctl', 'list-unit-files', '--all', '--plain', '--no-legend', '--no-pager'], 60)
     if rc != 0:
@@ -517,7 +574,7 @@ def chk_no_puller(p):
     names = set()
     for blob in (out, out2):
         for line in blob.decode('utf-8', 'strict').splitlines():
-            tok = [x for x in line.split() if x not in ('●', '*')]
+            tok = [x for x in line.split() if x not in ('\u25cf', '*')]
             if tok:
                 names.add(tok[0])
     if len(names) > MAX_UNITS:
@@ -527,18 +584,31 @@ def chk_no_puller(p):
     if NEW_UNIT in names:
         raise Halt('new_unit_already_exists')
     listed = sorted(names)
+    templates = [n for n in listed if TEMPLATE_RE.fullmatch(n)]
+    plain = [n for n in listed if not TEMPLATE_RE.fullmatch(n)]
     referrers = 0
-    for i in range(0, len(listed), CHUNK):
-        batch = listed[i:i + CHUNK]
-        rc3, out3, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p',
-                            'Id,Wants,Requires,Requisite,BindsTo,PartOf,Upholds,WantedBy,RequiredBy,UpheldBy,'
-                            'Triggers,TriggeredBy,Unit', '--'] + batch, 120)
+    shown = 0
+    batch_retries = 0
+    for i in range(0, len(plain), CHUNK):
+        batch = plain[i:i + CHUNK]
+        rc3, out3, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', SHOW_PULL_PROPS, '--'] + batch, 120)
         if rc3 != 0:
-            raise Halt('unit_show_batch_failed')
-        for block in out3.decode('utf-8', 'strict').split('\n\n'):
+            # a failed batch is retried one name at a time; a name that still cannot be shown fails the check
+            batch_retries += 1
+            parts = []
+            for n in batch:
+                rc4, out4, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', SHOW_PULL_PROPS, '--', n], 60)
+                if rc4 != 0:
+                    raise Halt('unit_show_failed')
+                parts.append(out4.decode('utf-8', 'strict'))
+            text3 = '\n\n'.join(parts)
+        else:
+            text3 = out3.decode('utf-8', 'strict')
+        for block in text3.split('\n\n'):
             if not block.strip():
                 continue
             kv = parse_kv(block)
+            shown += 1
             if kv.get('Id') == V1_UNIT:
                 continue
             for k, v in kv.items():
@@ -546,9 +616,17 @@ def chk_no_puller(p):
                     continue
                 if V1_UNIT in re.split(r'[\s,]+', v) or NEW_UNIT in re.split(r'[\s,]+', v):
                     referrers += 1
+    if shown != len(plain):
+        raise Halt('unit_show_incomplete')
+    for n in templates:
+        rc5, out5, _ = run(['/usr/bin/systemctl', 'cat', '--no-pager', '--', n], 30)
+        if rc5 != 0:
+            raise Halt('template_unreadable')
+        referrers += _template_referrers(out5.decode('utf-8', 'strict'))
     if referrers:
         raise Halt('referrer_found')
-    return {'units_seen': len(names), 'referrers': 0}
+    return {'units_seen': len(listed), 'units_shown': shown, 'templates_checked': len(templates),
+            'batch_retries': batch_retries, 'referrers': 0}
 
 
 def chk_listener_switch(p):
