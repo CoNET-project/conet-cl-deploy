@@ -196,7 +196,7 @@ P_CAP = {
     'P06': 60, 'P07': 90 + 90, 'P08': 60, 'P09': 30, 'P10': 6 * 30 + 30, 'P11': 12 * RPC_TIMEOUT, 'P12': BEACON_PROBE_TIMEOUT + 5,
 }
 B_CAP = {
-    'B1': 240 + 120 + 30 + 60, 'B2': 600, 'B3': 120 + 120 + 120, 'B4': 2 * 420, 'B5': 60 + 300,
+    'B1': 240 + 120 + 30 + 60, 'B2': 600, 'B3': 120 + 120 + 120, 'B4': 2 * 420, 'B5': 60 + 300 + 300,
     'B6': 60, 'B7': 60, 'B8': 60 + 30, 'B9': 30, 'START': 120 + 240 + 20 + 30 + 60,
     'FENCE_STOP': 320, 'CLEANUP': 60 + 30,
 }
@@ -1283,15 +1283,27 @@ def stage_b(p, steps, facts):
     if tree_hash(fs(outs[0])) != tree_hash(fs(outs[1])):
         raise Halt('B4_two_builds_differ')
     steps.append({'id': 'B4', 'name': 'build twice, trees equal', 'result': 'PASS'})
-    # B5: promote the built package; dependencies move beside it so runtime module resolution finds them
+    # B5: promote the built package; dependencies move beside it so runtime module resolution finds them.
+    # Ownership must match the unit User=/Group= (WorkingDirectory + ExecStartPre sha256sum run as that user).
     pkg = rroot + '/cl-payout-v2'
     shutil.copytree(fs(outs[0]), fs(pkg), symlinks=True)
     facts['package_tree_sha256'] = tree_hash(fs(pkg))
     os.rename(fs(nm_src + '/node_modules'), fs(pkg + '/node_modules'))
     shutil.copy(fs(src + '/' + MANIFEST_REL), fs(pkg + '/MANIFEST.expected.sha256'))
+    pkg_fs = fs(pkg)
+    os.lchown(pkg_fs, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(pkg_fs, followlinks=False):
+        for name in dirnames:
+            os.lchown(os.path.join(dirpath, name), uid, gid)
+        for name in filenames:
+            os.lchown(os.path.join(dirpath, name), uid, gid)
     rc, _, _ = run(['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], 300, cwd=fs(pkg))
     if rc != 0:
         raise Halt('B5_manifest_check_failed')
+    rc, _, _ = run(as_user(user, ['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], home),
+                   300, cwd=fs(pkg))
+    if rc != 0:
+        raise Halt('B5_manifest_not_readable_by_service_user')
     steps.append({'id': 'B5', 'name': 'package promoted, manifest OK', 'result': 'PASS'})
     # B6a (r6.3): stop directory = dirname(projection_file). Owner v1 user, group projection_gid, mode 2710.
     stop_dir = stop_dir_of(p)

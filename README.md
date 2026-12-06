@@ -79,4 +79,6 @@ and the state directory, installs the unit (`Restart=no`, not enabled; the white
 The drop-in removal is always attempted after a start or a halt.
 Service-user steps (git clone/checkout, `npm ci`, archive extract, frozen-source check, build) run under
 `runuser` with `HOME` set to the release directory via `/usr/bin/env`; `npm ci` also uses `--cache` under that
-directory so cache and logs stay inside the release tree.
+directory so cache and logs stay inside the release tree. After the package is promoted, B5 recursively
+`lchown`s the package tree to the service user (without following symlinks) and re-checks
+`MANIFEST.expected.sha256` as that user so `WorkingDirectory` and `ExecStartPre` remain readable.
