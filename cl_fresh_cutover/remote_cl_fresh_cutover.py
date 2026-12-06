@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.2'
+TOOL_REV = 'r6.3.3'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -513,9 +513,10 @@ def chk_no_process(p):
 # as a wildcard, so a token that could name either unit counts as a referrer (fail closed).
 TEMPLATE_RE = re.compile(r'[^@\s/]+@\.[^@\s/]+')
 SHOW_PULL_PROPS = ('Id,Wants,Requires,Requisite,BindsTo,PartOf,Upholds,WantedBy,RequiredBy,UpheldBy,'
-                   'Triggers,TriggeredBy,Unit')
+                   'Triggers,TriggeredBy,OnFailure,OnSuccess,Unit')
 TEMPLATE_PULL_KEYS = frozenset(['Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Upholds', 'WantedBy',
-                                'RequiredBy', 'UpheldBy', 'Triggers', 'TriggeredBy', 'Unit', 'Also'])
+                                'RequiredBy', 'UpheldBy', 'Triggers', 'TriggeredBy', 'OnFailure', 'OnSuccess',
+                                'Unit', 'Also'])
 
 
 def _unit_text_logical_lines(text):
@@ -523,6 +524,9 @@ def _unit_text_logical_lines(text):
     buf = None
     for raw in text.splitlines():
         piece = raw.strip()
+        # r6.3.3: comment lines are dropped before continuation joining, as systemd does
+        if piece[:1] in ('#', ';'):
+            continue
         if buf is not None:
             piece = buf + ' ' + piece
             buf = None
@@ -544,8 +548,10 @@ def _template_dep_tokens(text):
         if key not in TEMPLATE_PULL_KEYS:
             continue
         for tok in re.split(r'[\s,]+', value.strip()):
+            # r6.3.3: quotes around a token are removed before matching (systemd unquotes dependency words)
+            tok = tok.strip('\'"').lstrip('-!').strip('\'"')
             if tok:
-                yield tok.lstrip('-!')
+                yield tok
 
 
 def _token_may_name(token, unit):

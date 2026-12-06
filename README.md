@@ -1,6 +1,6 @@
 # conet-cl-deploy
 
-Runtime script for the CoNET CL fresh-daemon cutover (tool r6.3.2): stage P (read-only preflight) and stage B (first start).
+Runtime script for the CoNET CL fresh-daemon cutover (tool r6.3.3): stage P (read-only preflight) and stage B (first start).
 
 ## Layout
 
