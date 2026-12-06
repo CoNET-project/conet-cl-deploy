@@ -31,7 +31,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.7'
+TOOL_REV = 'r6.3.8'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -1236,11 +1236,14 @@ def stage_b(p, steps, facts):
     export = rroot + '/export'
     archive = rroot + '/frozen.tar'
     os.mkdir(fs(export), 0o750)
+    os.chown(fs(export), uid, gid)
     rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'archive', '--output', fs(archive), EXPECTED_COMMIT]),
                    120, env=env_home)
     if rc != 0:
         raise Halt('B3_archive_failed')
-    rc, _, _ = run(['/usr/bin/tar', '-x', '-f', fs(archive), '-C', fs(export)], 120)
+    # Extract as the service user. --no-same-owner so root-owned archive members do not stay root;
+    # modes from git archive are kept (no --no-same-permissions): they are already safe for a v1 tree.
+    rc, _, _ = run(as_user(user, ['/usr/bin/tar', '-x', '--no-same-owner', '-f', fs(archive), '-C', fs(export)]), 120)
     if rc != 0:
         raise Halt('B3_extract_failed')
     gate_log = rroot + '/frozen-gate.log'
@@ -1248,7 +1251,9 @@ def stage_b(p, steps, facts):
                      120, fs(gate_log))
     with open(fs(gate_log), 'rb') as f:
         gate_out = f.read()
-    if rc != 0 or b'RESULT PASS' not in gate_out:
+    stripped = gate_out.rstrip()
+    last_line = stripped.rsplit(b'\n', 1)[-1] if stripped else b''
+    if rc != 0 or last_line != b'[frozen-source-check] RESULT: PASS':
         raise Halt('B3_frozen_source_check_not_pass')
     steps.append({'id': 'B3', 'name': 'frozen-source QA check PASS', 'result': 'PASS'})
     # B4: build twice from the same clone; output and build logs go to files
