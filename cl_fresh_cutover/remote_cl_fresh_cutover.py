@@ -31,7 +31,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.6'
+TOOL_REV = 'r6.3.7'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -1227,7 +1227,7 @@ def stage_b(p, steps, facts):
     for f in ('package.json', 'package-lock.json'):
         shutil.copy(fs(src + '/' + f), fs(nm_src + '/' + f))
         os.chown(fs(nm_src + '/' + f), uid, gid)
-    rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--no-audit', '--no-fund']), 600,
+    rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--ignore-scripts', '--no-audit', '--no-fund']), 600,
                    env={'HOME': fs(rroot), 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=fs(nm_src))
     if rc != 0:
         raise Halt('B2_npm_ci_failed')
