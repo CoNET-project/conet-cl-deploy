@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""CL fresh daemon cutover, remote stage tool r6.2d.
+"""CL fresh daemon cutover, remote stage tool r6.3.
 
 Public script. It references only public endpoints (GitHub, rpc1, publicrpc). It contains no private host, path,
 account or key location. The on-chain contract address it checks is a public value.
@@ -30,8 +30,8 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.2d'
-SCHEMA = 'cl-fresh-cutover-r62'
+TOOL_REV = 'r6.3'
+SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
 DAEMON_BRANCH = None  # set by validate_params from the daemon_branch parameter
@@ -144,7 +144,7 @@ DAEMON_READ_KEYS = frozenset([
     # with chainAddresses.build-source.ts, which does not read this name.
     'BEAMIO_OPERATOR_CONFIG',
 ])
-# Names this unit sets itself. EnvironmentFile overrides Environment=, so the v1 file must not carry them.
+# Names this unit sets itself. They are not copied from v1 and their v1 values are ignored.
 UNIT_SET_KEYS = frozenset([
     'CONET_VALIDATOR_CL_REWARD_PAYOUT', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE',
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION',
@@ -152,7 +152,7 @@ UNIT_SET_KEYS = frozenset([
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK', 'CONET_VALIDATOR_DEPOSIT_REDEEM',
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B',
 ])
-# Daemon-read names that a v1 environment file may carry only after a reviewed tool revision. Empty at r6.2d.
+# Daemon-read names that v1 Environment= may carry only after a reviewed tool revision. Empty at r6.3.
 REVIEWED_V1_ENV_EXTRA = frozenset()
 FORBIDDEN_ENV = ['CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE',
                  'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOWLIST_FILE', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH',
@@ -164,6 +164,12 @@ SIGNER_CALL_TOKENS = ['signer_fenceClTicket', 'signer_getClPayment', 'signer_sen
 # Environment names whose values must match the daemon's own format rules (clPaymentHttps.ts). Format only.
 FORMAT_ENV = ['CONET_VALIDATOR_CL_PAYMENT_TLS_PORT', 'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME',
               'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256']
+# Names copied from v1 Environment= into the new unit as explicit Environment= lines (r6.3).
+COPY_KEYS = frozenset(REQUIRED_ENV + CRED_PATH_ENV + FORMAT_ENV + ['CONET_VALIDATOR_DEPOSIT_RPC_URL',
+                                                                   'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY',
+                                                                   'CONET_VALIDATOR_BEACON_REST_URL'])
+# A value copied into the unit must not carry characters that systemd would expand or quote.
+UNSAFE_VALUE_RE = re.compile(r'[\s"\\%$]')
 APPROVAL_RE = re.compile(r'CL-R6-([PB])-([0-9]{8}T[0-9]{4}Z)')
 DEPOSIT_KEY = 'CONET_VALIDATOR_DEPOSIT_RPC_URL'
 KEY_ARRAY_KEY = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY'
@@ -309,28 +315,48 @@ def owner_name(uid):
         raise Halt('owner_unknown')
 
 
-def read_env_file(path):
-    """Returns (key names, credential values). Credential values stay in memory for the checks only and are
-    never printed. Other values are dropped at once. Paths that are not absolute are kept as NON_PATH."""
-    names, cred, fmt = set(), {}, {}
-    with open(fs(path), 'r', encoding='utf-8', errors='strict') as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            k, v = line.split('=', 1)
-            k = k.strip()
-            if k.startswith('export '):
-                k = k[7:].strip()
-            if not re.fullmatch(r'[A-Z0-9_]+', k):
-                continue
-            names.add(k)
-            if k in CRED_PATH_ENV:
-                val = v.strip().strip('"').strip("'")
-                cred[k] = val if val.startswith('/') else NON_PATH
-            if k in VALUE_ENV:
-                fmt[k] = v.strip().strip('"').strip("'")
-    return names, cred, fmt
+def parse_environment_show(text):
+    """Parses the value of `systemctl show -p Environment` into an ordered list of (name, value) pairs.
+    Entries are separated by unquoted whitespace. Double or single quotes group a value, and a backslash escapes the
+    next character. Each entry must hold '='. Any other form is an uncertain result (Halt). No value is printed."""
+    entries = []
+    if not text.strip():
+        return entries
+    buf, quote, have = [], None, False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote is None and ch.isspace():
+            if have:
+                entries.append(''.join(buf))
+                buf, have = [], False
+            i += 1
+            continue
+        if quote is None and ch in ('"', "'"):
+            quote, have = ch, True
+        elif quote == ch:
+            quote = None
+        elif ch == '\\' and quote != "'" and i + 1 < n:
+            i += 1
+            buf.append(text[i])
+            have = True
+        else:
+            buf.append(ch)
+            have = True
+        i += 1
+    if quote is not None:
+        raise Halt('v1_environment_unparseable')
+    if have:
+        entries.append(''.join(buf))
+    pairs = []
+    for item in entries:
+        if '=' not in item:
+            raise Halt('v1_environment_unparseable')
+        k, v = item.split('=', 1)
+        if not k:
+            raise Halt('v1_environment_unparseable')
+        pairs.append((k, v))
+    return pairs
 
 
 def is_loopback_url(url):
@@ -394,9 +420,8 @@ def chk_v1_unit(p):
         raise Halt('v1_active_state')
     if props.get('UnitFileState') not in p['v1_unit_file_states_allowed']:
         raise Halt('v1_unit_file_state_not_allowed')
-    env_files = re.findall(r'(/[^\s]+)\s*\(ignore_errors=[a-z]+\)', props.get('EnvironmentFiles', ''))
-    if len(env_files) != 1:
-        raise Halt('v1_environment_file_not_unique')
+    if props.get('EnvironmentFiles', '').strip():
+        raise Halt('v1_environment_file_present')
     m = re.search(r'argv\[\]=([^;]*)', props.get('ExecStart', ''))
     node = None
     if m:
@@ -408,9 +433,9 @@ def chk_v1_unit(p):
         raise Halt('node_path_not_found')
     CTX['v1_user'] = props.get('User') or 'root'
     CTX['v1_group'] = props.get('Group') or CTX['v1_user']
-    CTX['v1_env_file'] = env_files[0]
     CTX['node'] = node
     return {'ActiveState': props.get('ActiveState'), 'SubState': props.get('SubState'),
+            'EnvironmentFiles': 'none',
             'UnitFileState': props.get('UnitFileState'), 'MainPID': '0'}
 
 
@@ -534,40 +559,53 @@ def chk_listener_switch(p):
 
 
 def chk_v1_env_and_credentials(p):
-    file_names, cred, fmt = read_env_file(CTX['v1_env_file'])
-    rc, _out, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'Environment', V1_UNIT], 30)
+    """r6.3: the v1 configuration is read from its effective Environment= (systemctl show), not from a file.
+    Only whitelisted names keep their values in memory. UNIT_SET names are skipped. Values are never printed."""
+    rc, out, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'Environment', V1_UNIT], 30)
     if rc != 0:
         raise Halt('v1_environment_unreadable')
-    # Required names are judged from the environment file only: the new unit does not inherit Environment=.
-    missing = [n for n in REQUIRED_ENV if n not in file_names]
+    text = out.decode('utf-8', 'strict')
+    line = ''
+    for ln in text.splitlines():
+        if ln.startswith('Environment='):
+            line = ln[len('Environment='):]
+    pairs = parse_environment_show(line)
+    env = {}
+    for k, v in pairs:
+        env[k] = v
+    names = set(env)
+    missing = [n for n in REQUIRED_ENV if n not in names]
     if missing:
         raise Halt('v1_required_env_name_missing')
-    if [n for n in FORBIDDEN_ENV if n in file_names]:
+    if [n for n in FORBIDDEN_ENV if n in names]:
         raise Halt('forbidden_env_name_present')
-    overlap = sorted(file_names & UNIT_SET_KEYS)
-    if overlap:
-        CTX['p05b_names'] = ','.join(overlap)
-        raise Halt('v1_env_overrides_unit_keys')
-    unreviewed = sorted((file_names & DAEMON_READ_KEYS) - set(REQUIRED_ENV) - set(CRED_PATH_ENV)
-                        - {BEACON_KEY} - REVIEWED_V1_ENV_EXTRA)
-    if unreviewed:
-        CTX['p05b_names'] = ','.join(unreviewed)
-        raise Halt('v1_env_daemon_key_not_reviewed')
     sock = lstat_or_none(p['signer_socket'])
     if sock is None or not _stat.S_ISSOCK(sock.st_mode):
         raise Halt('signer_socket_unavailable')
-    facts = {'required_names_present': len(REQUIRED_ENV), 'forbidden_names_present': 0,
-             'p05b_overlap_names': 0, 'p05b_unreviewed_names': 0, 'signer_socket': 'present'}
+    if env['CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET'] != p['signer_socket']:
+        raise Halt('signer_socket_env_mismatch')
+    unreviewed = sorted((names & DAEMON_READ_KEYS) - COPY_KEYS - UNIT_SET_KEYS - REVIEWED_V1_ENV_EXTRA)
+    if unreviewed:
+        CTX['p05b_names'] = ','.join(unreviewed)
+        raise Halt('v1_env_daemon_key_not_reviewed')
+    whitelist = {k: env[k] for k in sorted(names) if k in COPY_KEYS}
+    CTX['copy_env'] = whitelist
+    unit_set_skipped = sorted(names & UNIT_SET_KEYS)
+    other_names = sorted(names - COPY_KEYS - UNIT_SET_KEYS)
+    fmt = {k: v for k, v in whitelist.items() if k in VALUE_ENV}
+    cred = {k: whitelist.get(k, '') for k in CRED_PATH_ENV}
+    facts = {'v1_env_names_total': len(names), 'copied_names': len(whitelist),
+             'unit_set_names_skipped': len(unit_set_skipped), 'other_names_not_copied': len(other_names),
+             'required_names_present': len(REQUIRED_ENV), 'forbidden_names_present': 0,
+             'p05b_unreviewed_names': 0, 'signer_socket': 'present', 'signer_socket_env_match': True}
     facts.update(check_values(fmt, p))
     facts.update(check_tls_formats(fmt))
     for k in CRED_PATH_ENV:
-        if k not in file_names:
-            raise Halt('credential_value_not_in_env_file')
+        if k not in whitelist:
+            raise Halt('credential_value_not_in_env')
         val = cred.get(k)
-        if val == NON_PATH or val is None:
+        if not val.startswith('/'):
             raise Halt('credential_not_absolute_path')
-        if not val:
-            raise Halt('credential_value_missing')
         try:
             st = os.stat(fs(val))
         except OSError:
@@ -578,7 +616,9 @@ def chk_v1_env_and_credentials(p):
         facts['cred_' + k] = {'absolute_path': True, 'owner': owner_name(st.st_uid), 'mode': oct(mode)}
     if cred.get('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY') == cred.get('CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY'):
         raise Halt('credential_key_and_request_key_identical')
+    env.clear()
     cred.clear()
+    fmt.clear()
     return facts
 
 
@@ -626,12 +666,18 @@ def chk_github(p):
     return {'daemon_head_matches_commit': True, 'tool_head_matches_clone': True}
 
 
+def stop_dir_of(p):
+    """r6.3: the stop directory is created by stage B and holds projection, lease and challenge socket."""
+    return os.path.dirname(p['projection_file'])
+
+
 def chk_absent_paths(p):
     state_dir = p['state_dir']
     state_file = p['state_file']
     fence = p['projection_file'] + '.fence'
     lockdir = state_dir + '/.' + os.path.basename(state_file) + '.claim-writer-lock'
-    listed = [state_dir, state_file, state_file + '.stop-audit.jsonl', state_file + '.unresolved.jsonl',
+    stop_dir = stop_dir_of(p)
+    listed = [stop_dir, state_dir, state_file, state_file + '.stop-audit.jsonl', state_file + '.unresolved.jsonl',
               p['projection_file'], fence, lockdir, p['lease_file'], release_root(p), UNIT_PATH, DROPIN,
               '/usr/lib/systemd/system/' + NEW_UNIT, '/run/systemd/system/' + NEW_UNIT, p['challenge_socket']]
     for path in listed:
@@ -643,10 +689,9 @@ def chk_absent_paths(p):
 
 
 def chk_parent_dirs(p):
-    for path in (p['projection_file'], p['lease_file']):
-        st = lstat_or_none(os.path.dirname(path))
-        if st is None or not _stat.S_ISDIR(st.st_mode):
-            raise Halt('parent_dir_missing')
+    st = lstat_or_none(os.path.dirname(stop_dir_of(p)))
+    if st is None or not _stat.S_ISDIR(st.st_mode):
+        raise Halt('stop_dir_parent_missing')
     st = lstat_or_none(os.path.dirname(p['state_dir']))
     if st is None or not _stat.S_ISDIR(st.st_mode):
         raise Halt('state_parent_missing')
@@ -796,6 +841,12 @@ def validate_params(raw):
         raise Halt('params_key_array_invalid')
     if not raw['state_file'].startswith(raw['state_dir'] + '/'):
         raise Halt('params_state_file_outside_state_dir')
+    stop_dir = os.path.dirname(raw['projection_file'])
+    if os.path.dirname(raw['lease_file']) != stop_dir or os.path.dirname(raw['challenge_socket']) != stop_dir:
+        raise Halt('params_stop_dir_mismatch')
+    sd = raw['state_dir']
+    if stop_dir == sd or sd.startswith(stop_dir + '/') or stop_dir.startswith(sd + '/'):
+        raise Halt('params_stop_dir_overlaps_state_dir')
     if not isinstance(raw['v1_unit_file_states_allowed'], list) or not raw['v1_unit_file_states_allowed']:
         raise Halt('params_unit_states_invalid')
     if raw['vdr_code_sha256_expected'] is not None and not re.fullmatch(r'[0-9a-f]{64}', raw['vdr_code_sha256_expected']):
@@ -851,7 +902,7 @@ def stage_p(p, steps):
             steps.append({'id': sid, 'name': name, 'result': 'PASS'})
         except Halt as h:
             entry = {'id': sid, 'name': name, 'result': 'FAIL', 'reason': h.code}
-            if h.code in ('v1_env_overrides_unit_keys', 'v1_env_daemon_key_not_reviewed'):
+            if h.code == 'v1_env_daemon_key_not_reviewed':
                 entry['key_names'] = CTX.get('p05b_names', '')
             steps.append(entry)
             return facts, False
@@ -958,6 +1009,16 @@ def stage_b(p, steps, facts):
     if rc != 0:
         raise Halt('B5_manifest_check_failed')
     steps.append({'id': 'B5', 'name': 'package promoted, manifest OK', 'result': 'PASS'})
+    # B6a (r6.3): stop directory = dirname(projection_file). Owner v1 user, group projection_gid, mode 2710.
+    stop_dir = stop_dir_of(p)
+    os.mkdir(fs(stop_dir), 0o700)
+    CTX['stop_dir_created'] = True
+    os.chown(fs(stop_dir), uid, p['projection_gid'])
+    os.chmod(fs(stop_dir), 0o2710)
+    st = os.stat(fs(stop_dir))
+    if st.st_uid != uid or st.st_gid != p['projection_gid'] or _stat.S_IMODE(st.st_mode) != 0o2710:
+        raise Halt('B6_stop_dir_readback')
+    steps.append({'id': 'B6a', 'name': 'stop directory created, readback', 'result': 'PASS'})
     # B6: state dir (0700) and lease file (0640, group = projection gid)
     os.mkdir(fs(p['state_dir']), 0o700)
     os.chown(fs(p['state_dir']), uid, gid)
@@ -967,12 +1028,19 @@ def stage_b(p, steps, facts):
     CTX['lease_created'] = True
     steps.append({'id': 'B6', 'name': 'state dir and lease created', 'result': 'PASS'})
     # B7: unit from the template in the pinned daemon source. Credentials are referenced in place, not copied.
+    # r6.3: the v1 values are written as explicit Environment= lines (no EnvironmentFile line at all).
     with open(fs(src + '/' + TEMPLATE_REL), 'r', encoding='utf-8') as f:
         tpl = f.read()
-    unit = tpl.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
-    unit = unit.replace('<PACKAGE_DIR>', pkg).replace('<ENV_FILE>', CTX['v1_env_file'])
-    unit = unit.replace('<RELEASE_MANIFEST>', pkg + '/MANIFEST.expected.sha256')
-    unit = unit.replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
+    lines = tpl.split('\n')
+    env_idx = [i for i, ln in enumerate(lines) if ln == 'EnvironmentFile=<ENV_FILE>']
+    if len(env_idx) != 1:
+        raise Halt('B7_template_env_line_count')
+    env_lines = []
+    for k in sorted(CTX.get('copy_env', {})):
+        v = CTX['copy_env'][k]
+        if UNSAFE_VALUE_RE.search(v) or UNSAFE_VALUE_RE.search(k):
+            raise Halt('B7_env_value_unsafe')
+        env_lines.append('Environment=%s=%s' % (k, v))
     extra = ('Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT=1\n'
              'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE=%s\n'
              'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE=%s\n'
@@ -980,12 +1048,20 @@ def stage_b(p, steps, facts):
              'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID=%d\n'
              'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET=%s\n'
              'Environment=CONET_VALIDATOR_DEPOSIT_REDEEM=%s\n'
-             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK=%d\n') % (
+             'Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK=%d') % (
         p['state_file'], p['lease_file'], p['projection_file'], p['projection_gid'], p['challenge_socket'],
         VDR, DEPLOY_BLOCK)
-    unit = unit.replace('EnvironmentFile=' + CTX['v1_env_file'] + '\n',
-                        'EnvironmentFile=' + CTX['v1_env_file'] + '\n' + extra)
-    if re.search(r'<[A-Z_]+>', unit) or 'EnvironmentFile=' not in unit or extra not in unit:
+    for ln in ('\n'.join(env_lines) + '\n' + extra).split('\n'):
+        if ln and UNSAFE_VALUE_RE.search(ln.split('=', 2)[-1]):
+            raise Halt('B7_env_value_unsafe')
+    lines[env_idx[0]:env_idx[0] + 1] = env_lines + extra.split('\n')
+    unit = '\n'.join(lines)
+    unit = unit.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
+    unit = unit.replace('<PACKAGE_DIR>', pkg).replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
+    unit = unit.replace('<RELEASE_MANIFEST>', pkg + '/MANIFEST.expected.sha256')
+    if re.search(r'<[A-Z_]+>', unit) or 'EnvironmentFile' in unit or extra.split('\n')[0] not in unit:
+        raise Halt('B7_unit_render_incomplete')
+    if unit.count('Environment=') != len(env_lines) + len(extra.split('\n')) + tpl.count('Environment='):
         raise Halt('B7_unit_render_incomplete')
     write_exclusive(UNIT_PATH, unit.encode(), 0o644, ROOT_OWNER[0], ROOT_OWNER[1])
     CTX['unit_installed'] = True
@@ -1128,7 +1204,8 @@ def cleanup_dropin(steps, facts):
 
 def residue(p):
     """Paths that may remain after a halt. Reported in the receipt so that cleanup can be checked."""
-    left = {'release_root': os.path.exists(fs(release_root(p))), 'state_dir': os.path.exists(fs(p['state_dir'])),
+    left = {'release_root': os.path.exists(fs(release_root(p))), 'stop_dir': os.path.exists(fs(stop_dir_of(p))),
+            'state_dir': os.path.exists(fs(p['state_dir'])),
             'lease_file': os.path.exists(fs(p['lease_file'])), 'unit_file': os.path.exists(fs(UNIT_PATH)),
             'dropin_file': os.path.exists(fs(DROPIN))}
     return left
