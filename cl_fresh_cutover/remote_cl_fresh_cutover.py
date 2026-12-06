@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.3'
+TOOL_REV = 'r6.3.4'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -512,11 +512,18 @@ def chk_no_process(p):
 # dependency lines are matched against the two units under test. A "%" specifier in a dependency token is read
 # as a wildcard, so a token that could name either unit counts as a referrer (fail closed).
 TEMPLATE_RE = re.compile(r'[^@\s/]+@\.[^@\s/]+')
-SHOW_PULL_PROPS = ('Id,Wants,Requires,Requisite,BindsTo,PartOf,Upholds,WantedBy,RequiredBy,UpheldBy,'
-                   'Triggers,TriggeredBy,OnFailure,OnSuccess,Unit')
-TEMPLATE_PULL_KEYS = frozenset(['Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Upholds', 'WantedBy',
-                                'RequiredBy', 'UpheldBy', 'Triggers', 'TriggeredBy', 'OnFailure', 'OnSuccess',
-                                'Unit', 'Also'])
+# r6.3.4: a unit other than the two under test is a referrer only through its forward properties (it names
+# one of them). The reverse properties of other units (system.slice RequiredBy, for example) are not checked:
+# every service implicitly requires system.slice, so they always list the v1 unit. The v1 unit itself is the
+# opposite case: any reverse property that names another unit means something pulls it.
+FORWARD_PULL_PROPS = frozenset(['Wants', 'Requires', 'Requisite', 'BindsTo', 'PartOf', 'Upholds', 'OnFailure',
+                                'OnSuccess', 'Triggers', 'Unit'])
+REVERSE_PULL_PROPS = frozenset(['WantedBy', 'RequiredBy', 'RequisiteOf', 'BoundBy', 'UpheldBy', 'TriggeredBy',
+                                'OnFailureOf', 'OnSuccessOf', 'ConsistsOf'])
+SHOW_PULL_PROPS = 'Id,' + ','.join(sorted(FORWARD_PULL_PROPS | REVERSE_PULL_PROPS))
+# in a template file, [Install] only matters through Also=: WantedBy=, RequiredBy= and UpheldBy= there say
+# which target pulls the template, the opposite direction to the one checked here
+INSTALL_PULL_KEYS = frozenset(['Also'])
 
 
 def _unit_text_logical_lines(text):
@@ -540,18 +547,46 @@ def _unit_text_logical_lines(text):
 
 
 def _template_dep_tokens(text):
+    section = None
     for line in _unit_text_logical_lines(text):
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip()
+            continue
         if not line or line[0] in '#;' or '=' not in line:
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if key not in TEMPLATE_PULL_KEYS:
+        if section == 'Install':
+            wanted = INSTALL_PULL_KEYS
+        else:
+            wanted = FORWARD_PULL_PROPS
+        if key not in wanted:
             continue
         for tok in re.split(r'[\s,]+', value.strip()):
             # r6.3.3: quotes around a token are removed before matching (systemd unquotes dependency words)
             tok = tok.strip('\'"').lstrip('-!').strip('\'"')
             if tok:
                 yield tok
+
+
+def _block_referrers(kv):
+    is_v1 = kv.get('Id') == V1_UNIT
+    hits = 0
+    for k, v in kv.items():
+        if k == 'Id':
+            continue
+        toks = [t for t in re.split(r'[\s,]+', v) if t]
+        if is_v1:
+            if k in REVERSE_PULL_PROPS:
+                if any(t != V1_UNIT for t in toks):
+                    hits += 1
+                continue
+            targets = (NEW_UNIT,)
+        else:
+            targets = (V1_UNIT, NEW_UNIT)
+        if k in FORWARD_PULL_PROPS and any(t in targets for t in toks):
+            hits += 1
+    return hits
 
 
 def _token_may_name(token, unit):
@@ -615,13 +650,7 @@ def chk_no_puller(p):
                 continue
             kv = parse_kv(block)
             shown += 1
-            if kv.get('Id') == V1_UNIT:
-                continue
-            for k, v in kv.items():
-                if k == 'Id':
-                    continue
-                if V1_UNIT in re.split(r'[\s,]+', v) or NEW_UNIT in re.split(r'[\s,]+', v):
-                    referrers += 1
+            referrers += _block_referrers(kv)
     if shown != len(plain):
         raise Halt('unit_show_incomplete')
     for n in templates:
