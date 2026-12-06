@@ -30,7 +30,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3'
+TOOL_REV = 'r6.3.1'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -169,7 +169,12 @@ COPY_KEYS = frozenset(REQUIRED_ENV + CRED_PATH_ENV + FORMAT_ENV + ['CONET_VALIDA
                                                                    'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY',
                                                                    'CONET_VALIDATOR_BEACON_REST_URL'])
 # A value copied into the unit must not carry characters that systemd would expand or quote.
-UNSAFE_VALUE_RE = re.compile(r'[\s"\\%$]')
+UNSAFE_VALUE_RE = re.compile(r'[\s"\'\\%$]|[^\x21-\x7e]')
+
+
+def unsafe_value(v):
+    """True when a value must not be written into a unit line (N1: printable ASCII only, minus quoting characters)."""
+    return UNSAFE_VALUE_RE.search(v) is not None
 APPROVAL_RE = re.compile(r'CL-R6-([PB])-([0-9]{8}T[0-9]{4}Z)')
 DEPOSIT_KEY = 'CONET_VALIDATOR_DEPOSIT_RPC_URL'
 KEY_ARRAY_KEY = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY'
@@ -336,7 +341,9 @@ def parse_environment_show(text):
             quote, have = ch, True
         elif quote == ch:
             quote = None
-        elif ch == '\\' and quote != "'" and i + 1 < n:
+        elif ch == '\\' and quote != "'":
+            if i + 1 >= n or text[i + 1] not in '\\"$`':
+                raise Halt('v1_environment_unparseable')
             i += 1
             buf.append(text[i])
             have = True
@@ -589,6 +596,9 @@ def chk_v1_env_and_credentials(p):
         CTX['p05b_names'] = ','.join(unreviewed)
         raise Halt('v1_env_daemon_key_not_reviewed')
     whitelist = {k: env[k] for k in sorted(names) if k in COPY_KEYS}
+    for _v in whitelist.values():
+        if unsafe_value(_v):
+            raise Halt('v1_copy_value_unsafe')
     CTX['copy_env'] = whitelist
     unit_set_skipped = sorted(names & UNIT_SET_KEYS)
     other_names = sorted(names - COPY_KEYS - UNIT_SET_KEYS)
@@ -1029,8 +1039,12 @@ def stage_b(p, steps, facts):
     steps.append({'id': 'B6', 'name': 'state dir and lease created', 'result': 'PASS'})
     # B7: unit from the template in the pinned daemon source. Credentials are referenced in place, not copied.
     # r6.3: the v1 values are written as explicit Environment= lines (no EnvironmentFile line at all).
+    # r6.3.1 (N5): placeholders are substituted first, then the Environment= lines are inserted.
     with open(fs(src + '/' + TEMPLATE_REL), 'r', encoding='utf-8') as f:
         tpl = f.read()
+    tpl = tpl.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
+    tpl = tpl.replace('<PACKAGE_DIR>', pkg).replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
+    tpl = tpl.replace('<RELEASE_MANIFEST>', pkg + '/MANIFEST.expected.sha256')
     lines = tpl.split('\n')
     env_idx = [i for i, ln in enumerate(lines) if ln == 'EnvironmentFile=<ENV_FILE>']
     if len(env_idx) != 1:
@@ -1038,7 +1052,7 @@ def stage_b(p, steps, facts):
     env_lines = []
     for k in sorted(CTX.get('copy_env', {})):
         v = CTX['copy_env'][k]
-        if UNSAFE_VALUE_RE.search(v) or UNSAFE_VALUE_RE.search(k):
+        if unsafe_value(v) or unsafe_value(k):
             raise Halt('B7_env_value_unsafe')
         env_lines.append('Environment=%s=%s' % (k, v))
     extra = ('Environment=CONET_VALIDATOR_CL_REWARD_PAYOUT=1\n'
@@ -1052,13 +1066,10 @@ def stage_b(p, steps, facts):
         p['state_file'], p['lease_file'], p['projection_file'], p['projection_gid'], p['challenge_socket'],
         VDR, DEPLOY_BLOCK)
     for ln in ('\n'.join(env_lines) + '\n' + extra).split('\n'):
-        if ln and UNSAFE_VALUE_RE.search(ln.split('=', 2)[-1]):
+        if ln and unsafe_value(ln.split('=', 2)[-1]):
             raise Halt('B7_env_value_unsafe')
     lines[env_idx[0]:env_idx[0] + 1] = env_lines + extra.split('\n')
     unit = '\n'.join(lines)
-    unit = unit.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
-    unit = unit.replace('<PACKAGE_DIR>', pkg).replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
-    unit = unit.replace('<RELEASE_MANIFEST>', pkg + '/MANIFEST.expected.sha256')
     if re.search(r'<[A-Z_]+>', unit) or 'EnvironmentFile' in unit or extra.split('\n')[0] not in unit:
         raise Halt('B7_unit_render_incomplete')
     if unit.count('Environment=') != len(env_lines) + len(extra.split('\n')) + tpl.count('Environment='):
