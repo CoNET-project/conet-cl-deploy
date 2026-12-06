@@ -20,6 +20,7 @@ Python 3.8 compatible, stdlib only.
 import hashlib
 import json as _json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -30,7 +31,7 @@ import time
 import urllib.parse
 import urllib.request
 
-TOOL_REV = 'r6.3.5'
+TOOL_REV = 'r6.3.6'
 SCHEMA = 'cl-fresh-cutover-r63'
 EXPECTED_COMMIT = '3a223cd8cef0c8a6c79058f735c413c76cd0b6d4'
 DAEMON_REPO_URL = 'https://github.com/settleonbase/x402sdk'
@@ -207,6 +208,7 @@ class Halt(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+        self.detail = {}
 
 
 class Budget:
@@ -382,10 +384,45 @@ def is_loopback_url(url):
     return u.scheme == 'http' and u.hostname in ('127.0.0.1', '::1') and port is not None and 1 <= port <= 65535
 
 
+def _url_key(url):
+    """Normalised parts: lowercase scheme and host, effective port, path without trailing slash, query, fragment."""
+    u = urllib.parse.urlsplit(url)
+    scheme = u.scheme.lower()
+    port = u.port
+    if port is None:
+        port = {'http': 80, 'https': 443}.get(scheme)
+    return scheme, (u.hostname or '').lower(), port, u.path.rstrip('/'), u.query, u.fragment
+
+
+def url_mismatch_category(value, local):
+    """None when the two URLs are equal after normalisation, else a category name. Values are never returned."""
+    if not isinstance(value, str) or value == '':
+        return 'missing'
+    try:
+        a = _url_key(value)
+        b = _url_key(local)
+    except ValueError:
+        return 'unparseable'
+    if a[0] != b[0]:
+        return 'scheme_mismatch'
+    if a[1] not in ('127.0.0.1', '::1'):
+        return 'not_loopback'
+    if a[1] != b[1]:
+        return 'host_mismatch'
+    if a[2] != b[2]:
+        return 'port_mismatch'
+    if a[3:] != b[3:]:
+        return 'path_mismatch'
+    return None
+
+
 def check_values(fmt, p):
     """Boolean checks of values read in memory. Values are never printed or hashed."""
-    if not is_loopback_url(p['local_rpc_url']) or fmt.get(DEPOSIT_KEY, '') != p['local_rpc_url']:
+    if not is_loopback_url(p['local_rpc_url']):
         raise Halt('deposit_rpc_url_not_local_expected')
+    category = url_mismatch_category(fmt.get(DEPOSIT_KEY, ''), p['local_rpc_url'])
+    if category:
+        raise Halt('deposit_rpc_url_' + category)
     if fmt.get(KEY_ARRAY_KEY, '') != p['key_array_expected']:
         raise Halt('key_array_not_expected')
     beacon = fmt.get(BEACON_KEY, '')
@@ -682,6 +719,72 @@ def chk_listener_switch(p):
     return {'listener_processes': seen}
 
 
+KEY_CRED_LABEL = {'CONET_VALIDATOR_CL_PAYMENT_TLS_KEY': 'key',
+                  'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY': 'request_key'}
+TLS_CRED_LABEL = {'CONET_VALIDATOR_CL_PAYMENT_TLS_CA': 'ca', 'CONET_VALIDATOR_CL_PAYMENT_TLS_CERT': 'cert'}
+
+
+def v1_identity():
+    """uid, primary gid and supplementary groups of the v1 service user (CTX['v1_user'])."""
+    user = CTX.get('v1_user') or 'root'
+    try:
+        pw = pwd.getpwnam(user)
+        groups = set(os.getgrouplist(user, pw.pw_gid))
+    except (KeyError, OSError, OverflowError):
+        raise Halt('v1_user_unknown')
+    return pw.pw_uid, pw.pw_gid, groups
+
+
+def check_private_key_file(path, v1, label):
+    """Mirrors the daemon readPrivateKey (x402sdk 3a223cd8, clPaymentHttps.ts): O_NOFOLLOW open, then fstat must be
+    a regular file owned by the service user, nlink 1, no group or other bits, size 1..65536. Returns lstat."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Halt('credential_path_unavailable')
+    if _stat.S_ISLNK(st.st_mode):
+        raise Halt(label + '_symlink_refused')
+    if not _stat.S_ISREG(st.st_mode):
+        raise Halt(label + '_not_regular_file')
+    if st.st_uid != v1[0]:
+        raise Halt(label + '_owner_not_v1_user')
+    if st.st_nlink != 1:
+        raise Halt(label + '_nlink_not_one')
+    if st.st_mode & 0o077:
+        raise Halt(label + '_mode_group_or_world')
+    if not (1 <= st.st_size <= 65536):
+        raise Halt(label + '_size_out_of_range')
+    return st
+
+
+def _readable_by(st, v1):
+    uid, gid, groups = v1
+    if uid == 0:
+        return True
+    mode = _stat.S_IMODE(st.st_mode)
+    if st.st_uid == uid:
+        return bool(mode & 0o400)
+    if st.st_gid == gid or st.st_gid in groups:
+        return bool(mode & 0o040)
+    return bool(mode & 0o004)
+
+
+def check_tls_material_file(path, v1, label):
+    """Mirrors the daemon: readFileSync(ca/cert) follows links and applies no owner or mode rule. The service
+    user must be able to read a non-empty regular file. Returns stat."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise Halt('credential_path_unavailable')
+    if not _stat.S_ISREG(st.st_mode):
+        raise Halt(label + '_not_regular_file')
+    if st.st_size == 0:
+        raise Halt(label + '_empty')
+    if not _readable_by(st, v1):
+        raise Halt(label + '_not_readable_by_v1_user')
+    return st
+
+
 def chk_v1_env_and_credentials(p):
     """r6.3: the v1 configuration is read from its effective Environment= (systemctl show), not from a file.
     Only whitelisted names keep their values in memory. UNIT_SET names are skipped. Values are never printed."""
@@ -728,20 +831,19 @@ def chk_v1_env_and_credentials(p):
              'p05b_unreviewed_names': 0, 'signer_socket': 'present', 'signer_socket_env_match': True}
     facts.update(check_values(fmt, p))
     facts.update(check_tls_formats(fmt))
+    v1 = v1_identity()
     for k in CRED_PATH_ENV:
         if k not in whitelist:
             raise Halt('credential_value_not_in_env')
         val = cred.get(k)
         if not val.startswith('/'):
             raise Halt('credential_not_absolute_path')
-        try:
-            st = os.stat(fs(val))
-        except OSError:
-            raise Halt('credential_path_unavailable')
-        mode = _stat.S_IMODE(st.st_mode)
-        if k in ('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY', 'CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY') and (mode & 0o077):
-            raise Halt('credential_key_group_or_world_access')
-        facts['cred_' + k] = {'absolute_path': True, 'owner': owner_name(st.st_uid), 'mode': oct(mode)}
+        if k in KEY_CRED_LABEL:
+            st = check_private_key_file(fs(val), v1, KEY_CRED_LABEL[k])
+        else:
+            st = check_tls_material_file(fs(val), v1, TLS_CRED_LABEL[k])
+        facts['cred_' + k] = {'absolute_path': True, 'owner': owner_name(st.st_uid),
+                              'mode': oct(_stat.S_IMODE(st.st_mode))}
     if cred.get('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY') == cred.get('CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY'):
         raise Halt('credential_key_and_request_key_identical')
     env.clear()
@@ -861,7 +963,10 @@ def _rpc(url, method, params):
 def _chain_check(url, p):
     if int(_rpc(url, 'eth_chainId', []), 16) != CHAIN_ID:
         raise Halt('chain_id_mismatch')
-    head = int(_rpc(url, 'eth_blockNumber', []), 16)
+    try:
+        head = int(_rpc(url, 'eth_blockNumber', []), 16)
+    except (TypeError, ValueError):
+        raise Halt('head_unreadable')
     code = _rpc(url, 'eth_getCode', [VDR, hex(head)])
     if not isinstance(code, str) or code in ('', '0x', '0x0'):
         raise Halt('vdr_code_empty')
@@ -881,27 +986,38 @@ def _chain_check(url, p):
     return {'block': head, 'code_bytes_sha256': digest, 'impl': impl}
 
 
+P11_CATEGORY = {'chain_id_mismatch': 'chain_id', 'vdr_code_empty': 'code_hash', 'vdr_code_not_hex': 'code_hash',
+                'vdr_code_hash_mismatch': 'code_hash', 'impl_slot_unreadable': 'impl', 'vdr_impl_mismatch': 'impl',
+                'head_unreadable': 'head'}
+
+
+def p11_category(exc):
+    """Failure class of one source. Transport and RPC errors, and any unexpected error, are 'unreachable'."""
+    if isinstance(exc, Halt):
+        return P11_CATEGORY.get(exc.code, 'unreachable')
+    return 'unreachable'
+
+
 def chk_chain(p):
     """P11: the local node first. A valid local result is used as it is. The public endpoints are tried in order
-    only when the local query fails or does not verify. Only the failure category is recorded."""
+    only when the local query fails or does not verify. Only the failure category of each source is recorded."""
     sources = [('local', p['local_rpc_url']), ('rpc1', RPC_PRIMARY), ('publicrpc', RPC_BACKUP)]
-    failures = []
+    categories = {}
     for source, url in sources:
         try:
             res = _chain_check(url, p)
-        except Halt as h:
-            failures.append((source, h.code))
-            continue
         except Exception as exc:
-            failures.append((source, 'exception_' + type(exc).__name__))
+            categories[source] = p11_category(exc)
             continue
         out = {'rpc_source': source, 'chain_id': CHAIN_ID}
         out.update(res)
-        out['failed_sources'] = [name for name, _ in failures]
-        out['local_failure_category'] = failures[0][1] if failures and failures[0][0] == 'local' else None
+        out['failed_sources'] = list(categories)
+        out['local_failure_category'] = categories.get('local')
         out['hash_basis'] = 'sha256_of_getCode_bytes_not_keccak'
         return out
-    raise Halt('chain_all_sources_failed')
+    halt = Halt('chain_all_sources_failed')
+    halt.detail = {'source_categories': dict(categories)}
+    raise halt
 
 
 def _beacon_get(url):
@@ -1020,24 +1136,51 @@ def as_user(user, argv):
     return ['/usr/sbin/runuser', '-u', user, '--'] + argv
 
 
+# A step runs only when every step it depends on PASSED; otherwise it is recorded as SKIPPED with the reason.
+P_DEPS = {'P03': ('P01',), 'P04': ('P01',), 'P05': ('P01',), 'P12': ('P05',)}
+# A FAIL here ends the stage at once: the v1 unit or its process may still be running. Any other FAIL lets the
+# independent checks run, so one receipt lists every obstacle. The verdict is still FAIL if any step failed.
+P_STOP_ON_FAIL = frozenset(['P01', 'P02'])
+
+
 def stage_p(p, steps):
     facts = {}
+    results = {}
+    stopped_after = None
     for sid, name, cap_key, fn in P_CHECKS:
+        if stopped_after is not None:
+            steps.append({'id': sid, 'name': name, 'result': 'SKIPPED', 'reason': 'stopped_after_' + stopped_after})
+            results[sid] = 'SKIPPED'
+            continue
+        blocked = [d for d in P_DEPS.get(sid, ()) if results.get(d) != 'PASS']
+        if blocked:
+            d = blocked[0]
+            steps.append({'id': sid, 'name': name, 'result': 'SKIPPED',
+                          'reason': 'depends_on_%s_%s' % (d, results.get(d, 'NOT_RUN'))})
+            results[sid] = 'SKIPPED'
+            continue
         try:
             if BUDGET is not None and BUDGET.end - time.monotonic() <= 0:
                 raise Halt('budget_exhausted')
             facts[sid] = fn(p)
+            results[sid] = 'PASS'
             steps.append({'id': sid, 'name': name, 'result': 'PASS'})
+            continue
         except Halt as h:
             entry = {'id': sid, 'name': name, 'result': 'FAIL', 'reason': h.code}
             if h.code == 'v1_env_daemon_key_not_reviewed':
                 entry['key_names'] = CTX.get('p05b_names', '')
-            steps.append(entry)
-            return facts, False
+            entry.update(getattr(h, 'detail', None) or {})
+            code = h.code
         except Exception as exc:  # any unexpected error is an uncertain result: FAIL, type name only
-            steps.append({'id': sid, 'name': name, 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__})
-            return facts, False
-    return facts, True
+            entry = {'id': sid, 'name': name, 'result': 'FAIL', 'reason': 'uncertain_%s' % type(exc).__name__}
+            code = None
+        results[sid] = 'FAIL'
+        steps.append(entry)
+        if sid in P_STOP_ON_FAIL or code == 'budget_exhausted':
+            stopped_after = sid
+    ok = all(results.get(sid) == 'PASS' for sid, _n, _k, _f in P_CHECKS)
+    return facts, ok
 
 
 def write_exclusive(path, data, mode, uid, gid):
