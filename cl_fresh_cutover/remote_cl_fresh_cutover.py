@@ -1559,6 +1559,352 @@ def _on_term(signum, frame):
     raise Halt('terminated')
 
 
+# S3 switches two already staged, release-gated installations. It never runs P/B
+# or their cleanup. Source provenance, operator exclusion and approval are
+# external preconditions; an approval reference is a receipt, not authority.
+S3_OLD = 'e9ec3b30578ca184c5c99f122a36825c3df0204a'
+S3_NEW = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
+S3_PINS = {
+    S3_OLD: ('51f5c82cad5e5a3e96710ff6a3dbff2a2ab6c03948fa0adcbc2ad896942a070a',
+             'ea0d7b2b3357e472d19bd99cb3f7758076eed6a852cf269405f3ca4cdd87b4e3'),
+    S3_NEW: ('c97ed18a75a91035059ccee2b1504a5314c481c2b2905d2683d0075a5a0bec22',
+             '036788945e6d65ae5bfbac5c5d091ce86be4885e7f80f4e9087c44d8e190ff63')}
+S3_LOCK = 'fe9bbee8e579b82b5a16c51e1f23fa98793de394728e076705e50cb16418e627'
+S3_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_NEW[:8] + '.conf'
+
+
+def _require(condition, reason):
+    if not condition:
+        raise Halt('S3_' + reason)
+
+
+def _trusted(path):
+    st = os.lstat(path)
+    _require(os.path.realpath(path) == path and st.st_uid == 0 and not st.st_mode & 0o022
+             and (_stat.S_ISREG(st.st_mode) or _stat.S_ISDIR(st.st_mode)), 'untrusted_path')
+    return path
+
+
+def _package(root, rev):
+    return root + '/cl-main-' + rev[:8] + '/cl-payout-v2'
+
+
+def _verify_release(root, rev):
+    pkg = _trusted(_package(root, rev))
+    base = _trusted(os.path.dirname(pkg))
+    manifest, expected = S3_PINS[rev]
+    with open(_trusted(base + '/BUILD-INFO'), encoding='ascii') as f:
+        info = f.read().splitlines()
+    _require(info[1:] == ['source-commit ' + rev, 'node v22.22.1', 'npm 9.2.0', 'tsc 5.8.3',
+                          'deps=npm-ci', 'lockfile-sha256 ' + S3_LOCK, 'manifest-sha256 ' + manifest,
+                          'releasable: yes (dependencies installed by npm ci from package-lock.json)'], 'build')
+    _trusted(pkg + '/node_modules')
+    for path, pin in ((base + '/MANIFEST.sha256', manifest), (pkg + '/MANIFEST.expected.sha256', expected)):
+        with open(_trusted(path), 'rb') as f:
+            data = f.read()
+        _require(hashlib.sha256(data).hexdigest() == pin, 'manifest')
+        for line in data.decode('ascii').splitlines():
+            digest, name = line.split('  ')
+            _require(sha256_file(_trusted(os.path.normpath(pkg + '/' + name))) == digest, 'artifact')
+
+
+def _unit():
+    keys = ('UnitFileState ActiveState SubState Result MainPID ControlPID ExecMainPID ExecMainCode ExecMainStatus '
+            'ExecMainStartTimestampMonotonic ExecMainExitTimestampMonotonic NRestarts Restart SendSIGKILL '
+            'Job NeedDaemonReload FragmentPath DropInPaths WorkingDirectory Environment User ExecStart '
+            'ExecStartPre ExecStop ExecStopPost TimeoutStopUSec').split()
+    rc, out, _ = run(['/usr/bin/systemctl', 'show', '--all', '--no-pager', '-p', ','.join(keys), NEW_UNIT], 15)
+    unit = parse_kv(out.decode())
+    _require(rc == 0 and set(keys) == set(unit) and unit['Job'] in ('', '0')
+             and unit['UnitFileState'] in ('static', 'disabled')
+             and unit['NeedDaemonReload'] == 'no' and unit['FragmentPath'] == UNIT_PATH
+             and unit['Restart'] == 'no' and unit['SendSIGKILL'] == 'no' and unit['NRestarts'] == '0'
+             and not unit['ExecStop'] and not unit['ExecStopPost']
+             and unit['TimeoutStopUSec'] in ('5min', '300s') and unit['ControlPID'] == '0'
+             and unit['Result'] == 'success', 'unit')
+    return unit
+
+
+def _site(p):
+    # The operator independently pins the canonical digest before any live reads.
+    # Never derive expected values from a mount, the unit or active drop-ins.
+    path = p['site_file']
+    _require(os.path.isabs(path) and os.path.realpath(path) == path, 'site_path')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+        st = os.fstat(f.fileno())
+        _require(_stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                 and _stat.S_IMODE(st.st_mode) in (0o400, 0o600) and 0 < st.st_size <= 4096, 'site_file')
+        raw = f.read(4097)
+        _require(len(raw) == st.st_size and os.path.samestat(st, os.lstat(path)), 'site_changed')
+    pairs = _json.loads(raw.decode('ascii'), object_pairs_hook=list)
+    _require(isinstance(pairs, list) and len(pairs) == 3 and all(type(x) is tuple for x in pairs), 'site_keys')
+    config = dict(pairs)
+    _require(set(config) == {'device', 'release', 'guardian'}, 'site_keys')
+    device, release, guardian = (config[k] for k in ('device', 'release', 'guardian'))
+    _require(re.fullmatch(r'/dev/[a-zA-Z0-9_-]+', device) and release != guardian
+             and all(re.fullmatch(r'[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.conf', name)
+                     for name in (release, guardian)), 'site_values')
+    _require(params_binding(config) == p['site_sha256'], 'site_digest')
+    return device.encode('ascii'), sorted([DROPIN_DIR + '/' + name for name in (release, guardian)])
+
+
+def _paths(unit, device):
+    root = _trusted(os.path.dirname(os.path.dirname(unit['WorkingDirectory'])))
+    env = parse_environment_show(unit['Environment'])
+    paths = []
+    for suffix in ('STATE_FILE', 'STOP_PROJECTION', 'WRITER_LEASE_FILE', 'STOP_CHALLENGE_SOCKET', 'OPS_SOCKET'):
+        path, = [v for k, v in env if k == 'CONET_VALIDATOR_CL_REWARD_PAYOUT_' + suffix]
+        _require(os.path.isabs(path) and os.path.realpath(path) == path, 'binding')
+        paths.append(path)
+    _require(len(set(paths)) == 5 and re.fullmatch(r'/[a-zA-Z0-9_./-]+', root), 'paths')
+    for directory in {root, os.path.dirname(paths[0]), os.path.dirname(paths[1])}:
+        rc, out, _ = run(['/usr/bin/findmnt', '-T', directory, '-n', '-o', 'SOURCE'], 10)
+        _require(rc == 0 and out == device + b'\n' and shutil.disk_usage(directory).free >= 2**30, 'volume')
+    return root, paths
+
+
+def _status(path, pid, uid):
+    import socket
+    import struct
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        s.connect(path)
+        peer = struct.unpack('3i', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        _require(peer[:2] == (pid, uid), 'ops_peer')
+        s.sendall(b'{"v":1,"cmd":"status"}\n')
+        with s.makefile('rb') as reader:
+            line = reader.readline(65536)
+        _require(line.endswith(b'\n'), 'status_short')
+        reply = _json.loads(line)
+        _require(reply['ok'] is True and reply['stop'] is True and reply['lane'] == 'stopped'
+                 and reply['availablePermit'] is False and reply['writeUncertain'] is False
+                 and reply['signer']['ready'] is True, 'status')
+
+
+def _read(path):
+    _require(_stat.S_ISREG(os.lstat(path).st_mode) and os.path.realpath(path) == path, 'file')
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def _snapshot(paths):
+    state, projection = paths[:2]
+    raw = _read(state)
+    ledger, stop = _json.loads(raw), _json.loads(_read(projection))
+    _require(ledger['version'] == 3 and isinstance(ledger['settleIntents'], list)
+             and stop['version'] == 2 and stop['signerControl']['stop'] is True
+             and ledger['signerControl']['stop'] is True and absent(projection + '.fence'), 'stop')
+    side = state + '.withdraw-intents.jsonl'
+    _require(_stat.S_ISREG(os.lstat(side).st_mode), 'sidecar')
+    digest = hashlib.sha256()
+    with open(side, 'rb') as f:
+        first = f.readline(4096)
+        checksum, body = first[:-1].split(b'\t')
+        header = _json.loads(body)
+        _require(first.endswith(b'\n') and hashlib.sha256(body).hexdigest().encode() == checksum
+                 and header['kind'] == 'header' and re.fullmatch('[a-f0-9]{32,128}', header['id'])
+                 and header['id'] == ledger['metrics']['laneIntentSidecarId'], 'side_binding')
+        digest.update(first)
+        for chunk in iter(lambda: f.read(1048576), b''):
+            digest.update(chunk)
+    return hashlib.sha256(raw).digest(), digest.digest()
+
+
+def _audit(state, pid):
+    raw = _read(state + '.stop-audit.jsonl')
+    _require(raw.endswith(b'\n'), 'audit_tail')
+    rows = [_json.loads(line) for line in raw.splitlines()]
+    first = max(i for i, r in enumerate(rows) if r['event'] == 'startup.stop')
+    generation = rows[first]['writerGeneration']
+    _require(re.fullmatch('[0-9a-f]{32}', generation), 'generation')
+    pending = False
+    for row in rows[first:]:
+        event = row['event']
+        _require(row['pid'] == pid and generation and row['writerGeneration'] == generation
+                 and row['stop'] is (event != 'release.applied'), 'audit_identity')
+        if event == 'release.requested':
+            _require(not pending, 'multiple_requests')
+            pending = True
+        elif event == 'release.applied':
+            _require(pending, 'unpaired_apply')
+            pending = False
+        else:
+            _require(event in ('startup.stop', 'stop.engaged'), 'audit_event')
+    _require(not pending and rows[-1]['stop'] is True, 'request_pending')
+    return raw
+
+
+def _writers(uid, lease):
+    processes = set()
+    for name in os.listdir('/proc'):
+        if not name.isdecimal():
+            continue
+        path = '/proc/' + name
+        try:
+            if os.stat(path).st_uid == uid:
+                with open(path + '/cmdline', 'rb') as f:
+                    if any(os.path.basename(arg) == b'resident-entry.mjs' for arg in f.read().split(b'\0')):
+                        processes.add(int(name))
+        except FileNotFoundError:
+            _require(absent(path), 'proc_race')
+    st = os.lstat(lease)
+    _require(_stat.S_ISREG(st.st_mode), 'lease_file')
+    holders = []
+    with open('/proc/locks', encoding='ascii') as f:
+        for line in f:
+            fields = line.replace('-> ', '').split()
+            major, minor, inode = fields[5].split(':')
+            if (int(major, 16), int(minor, 16), int(inode)) == (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino):
+                _require(fields[1:4] == ['FLOCK', 'ADVISORY', 'WRITE'] and '->' not in line, 'lease_unknown')
+                holders.append(int(fields[4]))
+    return processes, holders
+
+
+def _control(*args):
+    rc, _, _ = run(['/usr/bin/systemctl', *args], 310 if args[0] == 'stop' else 90)
+    _require(rc == 0, args[0])
+
+
+def _switch(p, steps):
+    ref = p['approval_ref']
+    _require(set(p) == {'stage', 'approval_ref', 'from', 'to', 'script_sha256', 'site_file', 'site_sha256'}
+             and p['from'] == S3_OLD and p['to'] == S3_NEW and p['script_sha256'] == sha256_file(__file__)
+             and re.fullmatch(r'CL-R6-S3-[0-9]{8}T[0-9]{4}Z', ref), 'approval')
+    time.strptime(ref[9:], '%Y%m%dT%H%MZ')
+    device, dropins = _site(p)
+    unit = _unit()
+    root, paths = _paths(unit, device)
+    state, projection, lease, challenge, ops = paths
+    uid = pwd.getpwnam(unit['User']).pw_uid
+    old_pid = int(unit['MainPID'])
+    started = int(unit['ExecMainStartTimestampMonotonic'])
+    _require(uid > 0 and old_pid > 1 and started > 0 and absent(S3_OVERRIDE), 'initial')
+    lock = os.path.join(os.path.dirname(state), '.' + os.path.basename(state) + '.claim-writer-lock')
+    old, new = (_package(root, rev) for rev in (S3_OLD, S3_NEW))
+    configs = [UNIT_PATH] + unit['DropInPaths'].split()
+    _require(len(set(configs)) == len(configs) and all(k.startswith(DROPIN_DIR + '/') for k in configs[1:]),
+             'dropins')
+    _require(_stat.S_ISREG(os.lstat(lease).st_mode), 'lease_type')
+    lease_id = os.lstat(lease)
+    _require(lease_id.st_nlink == 1 and lease_id.st_uid == uid and _stat.S_IMODE(lease_id.st_mode) == 0o640,
+             'lease_owner')
+    _require(sorted(configs[1:]) == dropins, 'release_config')
+    original = {path: _read(_trusted(path)) for path in configs}
+    override = ('[Service]\nWorkingDirectory=' + new + '\nExecStartPre=\n'
+                'ExecStartPre=/usr/bin/sha256sum -c ' + new + '/MANIFEST.expected.sha256\n').encode()
+
+    def check(pkg, pid):
+        u = _unit()
+        files = dict(original)
+        if pkg == new:
+            files[S3_OVERRIDE] = override
+        _require(sorted([UNIT_PATH] + u['DropInPaths'].split()) == sorted(files)
+                 and all(_read(_trusted(k)) == v for k, v in files.items())
+                 and u['WorkingDirectory'] == pkg and u['User'] == unit['User']
+                 and u['Environment'] == unit['Environment'] and os.path.samestat(lease_id, os.lstat(lease))
+                 and old not in u['Environment'] and u['ExecStart'].count('argv[]=') == 1
+                 and re.search(r'argv\[\]=/usr/bin/flock --no-fork -n ' + re.escape(lease) +
+                               r' /[\w./-]+/node -r \./signer/dist/src/noWebSocket\.js \./resident-entry\.mjs ;',
+                               u['ExecStart'])
+                 and u['ExecStartPre'].count('argv[]=') == 1
+                 and 'argv[]=/usr/bin/sha256sum -c ' + pkg + '/MANIFEST.expected.sha256 ;' in u['ExecStartPre'],
+                 'effective_config')
+        _require(int(u['MainPID']) == pid and _writers(uid, lease) == (({pid}, [pid]) if pid else (set(), [])),
+                 'writer')
+        if not pid:
+            _require(u['ActiveState'] == 'inactive' and u['SubState'] == 'dead' and u['ExecMainCode'] == '1'
+                     and u['ExecMainStatus'] == '0' and int(u['ExecMainPID']) == old_pid
+                     and int(u['ExecMainStartTimestampMonotonic']) == started
+                     and int(u['ExecMainExitTimestampMonotonic']) > started, 'exit_not_proven')
+            _require(all(absent(k) for k in ('/proc/%d' % old_pid, lock, challenge, ops)), 'residue')
+            return
+        _require(u['ActiveState'] == 'active' and u['SubState'] == 'running' and int(u['ExecMainPID']) == pid
+                 and (int(u['ExecMainStartTimestampMonotonic']) == started if pid == old_pid
+                      else int(u['ExecMainStartTimestampMonotonic']) > started)
+                 and os.readlink('/proc/%d/cwd' % pid) == pkg and _stat.S_ISDIR(os.lstat(lock).st_mode)
+                 and all(_stat.S_ISSOCK(os.lstat(k).st_mode) for k in (challenge, ops)), 'live')
+        owner = _json.loads(_read(lock + '/owner.json'))
+        _require(owner['pid'] == pid and owner['ledger'] == state, 'owner')
+        _status(ops, pid, uid)
+        return _audit(state, pid)
+
+    _verify_release(root, S3_OLD)
+    _verify_release(root, S3_NEW)
+    audit = check(old, old_pid)
+    snapshot = _snapshot(paths)
+    _require(check(old, old_pid) == audit and absent(projection + '.fence'), 'preflight_changed')
+    steps.append('preflight_stopped')
+    steps.append('stop_attempt')
+    _control('stop', NEW_UNIT)
+
+    def quiescent(pkg):
+        check(pkg, 0)
+        _require(_snapshot(paths) == snapshot and _audit(state, old_pid) == audit, 'old_changed')
+        check(pkg, 0)
+        _require(absent(projection + '.fence'), 'stop')
+
+    quiescent(old)
+    steps.append('exited_zero_no_writer')
+    with open(S3_OVERRIDE, 'xb') as f:
+        f.write(override)
+        f.flush()
+        os.fsync(f.fileno())
+    _control('daemon-reload')
+    _verify_release(root, S3_NEW)
+    quiescent(new)
+    steps.append('start_attempt')
+    _control('start', NEW_UNIT)
+    deadline = time.monotonic() + 30
+    new_pid = int(_unit()['MainPID'])
+    _require(new_pid > 1 and new_pid != old_pid, 'new_pid')
+    while absent(ops):
+        _require(time.monotonic() < deadline and int(_unit()['MainPID']) == new_pid, 'startup')
+        time.sleep(0.2)
+    current = check(new, new_pid)
+    extra = current[len(audit):]
+    _require(current.startswith(audit) and extra.count(b'\n') == 1, 'audit_delta')
+    startup = _json.loads(extra)
+    _require(startup['event'] == 'startup.stop' and startup['previousStop'] is True
+             and startup['stateSource'] == 'file' and startup['retiredPermit'] is None
+             and startup['writerGeneration'] != _json.loads(audit.splitlines()[-1])['writerGeneration'], 'startup_stop')
+    steps.append('new_stopped')
+    until = time.monotonic() + 120
+    files = (state, state + '.withdraw-intents.jsonl', projection)
+    baseline = tuple(os.lstat(k) for k in files)
+    _require(_snapshot(paths) == snapshot, 'startup_ledger')
+    while True:
+        _require(all((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) ==
+                     (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns)
+                     for st, now in zip(baseline, map(os.lstat, files))) and absent(projection + '.fence')
+                 and check(new, new_pid) == current, 'continuity')
+        if time.monotonic() >= until:
+            break
+        time.sleep(min(10, max(0, until - time.monotonic())))
+    _verify_release(root, S3_NEW)
+    _require(_snapshot(paths) == snapshot and check(new, new_pid) == current, 'final')
+    steps.append('observed_120s')
+
+
+def _stage_s3(raw):
+    import fcntl
+    steps, rc, reason = [], 3, 'unknown'
+    try:
+        fd = os.open(_trusted(DROPIN_DIR), os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _switch(raw, steps)
+            rc, reason = 0, 'stopped'
+        finally:
+            os.close(fd)
+    except Halt as h:
+        reason = h.code
+    except Exception as exc:
+        reason = 'uncertain_' + type(exc).__name__
+    print(_json.dumps({'stage': 'S3', 'steps': steps, 'reason': reason,
+                       'verdict': 'STOP_VERIFIED' if rc == 0 else 'HALTED_IN_PLACE'}))
+    return rc
+
+
 def main(argv):
     global BUDGET
     if len(argv) != 2:
@@ -1568,6 +1914,8 @@ def main(argv):
     raw = None
     try:
         raw = _json.loads(argv[1])
+        if isinstance(raw, dict) and raw.get('stage') == 'S3':
+            return _stage_s3(raw)
         p = validate_params(raw)
     except Halt as h:
         print(_json.dumps({'schema': SCHEMA, 'tool_rev': TOOL_REV, 'verdict': 'FAIL', 'reason': h.code}))
