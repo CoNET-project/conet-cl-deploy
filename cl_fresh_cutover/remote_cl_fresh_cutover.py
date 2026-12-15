@@ -1615,6 +1615,23 @@ def _unit():
             'ExecStartPre ExecStop ExecStopPost TimeoutStopUSec').split()
     rc, out, _ = run(['/usr/bin/systemctl', 'show', '--all', '--no-pager', '-p', ','.join(keys), NEW_UNIT], 15)
     unit = parse_kv(out.decode())
+    hooks = ('ExecStop', 'ExecStopPost')
+    missing = set(keys) - set(unit)
+    if missing and missing.issubset(hooks):
+        _require(rc == 0 and not (set(unit) - set(keys)), 'hook_show')
+        for k in hooks:
+            lines = [line for line in out.decode().splitlines() if line.partition('=')[0].strip() == k]
+            _require(lines == ([k + '='] if k in unit else []), 'hook_show')
+        # A missing line alone never proves that a stop hook is empty.
+        obj = '/org/freedesktop/systemd1/unit/' + NEW_UNIT.replace('-', '_2d').replace('.', '_2e')
+        bus = ['/usr/bin/busctl', '--system', '--no-pager', '--auto-start=no', 'get-property',
+               'org.freedesktop.systemd1', obj]
+        rc_id, identity, err = run(bus + ['org.freedesktop.systemd1.Unit', 'Id'], 5)
+        _require(rc_id == 0 and not err and identity == ('s "' + NEW_UNIT + '"\n').encode(), 'hook_unit')
+        for hook in hooks:
+            code, value, error = run(bus + ['org.freedesktop.systemd1.Service', hook], 5)
+            _require(code == 0 and not error and value == b'a(sasbttttuii) 0\n', 'hook_' + hook)
+        unit.update({k: '' for k in missing})
     _require(rc == 0 and set(keys) == set(unit) and unit['Job'] in ('', '0')
              and unit['UnitFileState'] in ('static', 'disabled')
              and unit['NeedDaemonReload'] == 'no' and unit['FragmentPath'] == UNIT_PATH
