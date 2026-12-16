@@ -1562,18 +1562,20 @@ def _on_term(signum, frame):
 # S3 switches two already staged, release-gated installations. It never runs P/B
 # or their cleanup. Source provenance, operator exclusion and approval are
 # external preconditions; an approval reference is a receipt, not authority.
-S3_OLD = 'e031ee36a5a00dc1656802c23a4cf2e8126da4a2'
-S3_NEW = '81229584f0c247ccd72727cbf4a5c046ea22820f'
+S3_OLD = '81229584f0c247ccd72727cbf4a5c046ea22820f'
+S3_NEW = '55685b96604868ee288a891f4117e236858e6f84'
 S3_EARLIER = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
+S3_SECOND = 'e031ee36a5a00dc1656802c23a4cf2e8126da4a2'
 S3_PINS = {
-    S3_OLD: ('5044cb3ea0ab33394e5e1c0f8d152c9a3092c647a03dcd1487ad361c2cb97cbe',
-             '1e1df688b242aaa0ea4575bc23ff7dafc0d9040fff66490d1976f15241f8fc62'),
-    S3_NEW: ('07bba8ceb8d324832a8bac9937e0dd0a11bdb17e5d6347f7c7d575b25b00419b',
-             '8e57274a51a60e09d25daabb8cbf59272533cf6655377e49dbcc2edcec819066')}
+    S3_OLD: ('07bba8ceb8d324832a8bac9937e0dd0a11bdb17e5d6347f7c7d575b25b00419b',
+             '8e57274a51a60e09d25daabb8cbf59272533cf6655377e49dbcc2edcec819066'),
+    S3_NEW: ('0f455e43e23ecfdafb5df437b540343d146b04eee0b05d45cbab6f8bec15e495',
+             'b6926cf6f6dfc40116822ff61946c099ecafe588733404c04da409db72f0819e')}
 S3_LOCK = 'fe9bbee8e579b82b5a16c51e1f23fa98793de394728e076705e50cb16418e627'
 S3_EARLIER_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_EARLIER[:8] + '.conf'
-S3_PRIOR_OVERRIDE = DROPIN_DIR + '/12-release-' + S3_OLD[:8] + '.conf'
-S3_OVERRIDE = DROPIN_DIR + '/13-release-' + S3_NEW[:8] + '.conf'
+S3_SECOND_OVERRIDE = DROPIN_DIR + '/12-release-' + S3_SECOND[:8] + '.conf'
+S3_PRIOR_OVERRIDE = DROPIN_DIR + '/13-release-' + S3_OLD[:8] + '.conf'
+S3_OVERRIDE = DROPIN_DIR + '/14-release-' + S3_NEW[:8] + '.conf'
 
 
 def _require(condition, reason):
@@ -1594,17 +1596,18 @@ def _override(pkg):
 
 
 def _release_set(configs, dropins):
-    # Pure: the live drop-ins are exactly the two site-pinned release files plus the 11 and 12 overrides, each once.
+    # Pure: the live drop-ins are exactly the two site-pinned release files plus the 11, 12 and 13 overrides, each once, with no 14.
     _require(len(dropins) == 2 and len(set(dropins)) == 2
-             and not {S3_EARLIER_OVERRIDE, S3_PRIOR_OVERRIDE, S3_OVERRIDE} & set(dropins)
-             and sorted(configs[1:]) == sorted(dropins + [S3_EARLIER_OVERRIDE, S3_PRIOR_OVERRIDE]),
+             and not {S3_EARLIER_OVERRIDE, S3_SECOND_OVERRIDE, S3_PRIOR_OVERRIDE, S3_OVERRIDE} & set(dropins)
+             and sorted(configs[1:]) == sorted(dropins + [S3_EARLIER_OVERRIDE, S3_SECOND_OVERRIDE, S3_PRIOR_OVERRIDE]),
              'release_config')
 
 
-def _prior_ok(original, old, earlier):
-    # Pure: the 12 and 11 overrides must be byte-identical to the templates rendered for the old and earlier packages.
+def _prior_ok(original, old, earlier, second):
+    # Pure: the 13, 11 and 12 overrides must be byte-identical to the templates rendered for the old, earlier and second packages.
     _require(original.get(S3_PRIOR_OVERRIDE) == _override(old), 'prior_override')
     _require(original.get(S3_EARLIER_OVERRIDE) == _override(earlier), 'prior_override')
+    _require(original.get(S3_SECOND_OVERRIDE) == _override(second), 'prior_override')
 
 
 def _package(root, rev):
@@ -1926,7 +1929,7 @@ def _held(name):
              'unit_ref')
 
 
-S3_STARTUP_WAIT = 1200
+S3_STARTUP_WAIT = 1500
 
 
 def _await_ops(ops, pid, stopped):
@@ -1964,6 +1967,7 @@ def _switch(p, steps):
     lock = os.path.join(os.path.dirname(state), '.' + os.path.basename(state) + '.claim-writer-lock')
     old, new = (_package(root, rev) for rev in (S3_OLD, S3_NEW))
     earlier = _package(root, S3_EARLIER)
+    second = _package(root, S3_SECOND)
     configs = [UNIT_PATH] + unit['DropInPaths'].split()
     _require(len(set(configs)) == len(configs) and all(k.startswith(DROPIN_DIR + '/') for k in configs[1:]),
              'dropins')
@@ -1973,7 +1977,7 @@ def _switch(p, steps):
              'lease_owner')
     _release_set(configs, dropins)
     original = {path: _read(_trusted(path)) for path in configs}
-    _prior_ok(original, old, earlier)
+    _prior_ok(original, old, earlier, second)
     override = _override(new)
     warm = {}
 
