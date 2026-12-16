@@ -1922,6 +1922,22 @@ def _held(name):
              'unit_ref')
 
 
+S3_STARTUP_WAIT = 1200
+
+
+def _await_ops(ops, pid, stopped):
+    # Bounded wait for the control socket of the same new process. Readiness is judged by the caller.
+    deadline = time.monotonic() + S3_STARTUP_WAIT
+    probe = 0.0
+    while absent(ops):
+        now = time.monotonic()
+        _require(now < deadline and int(_unit()['MainPID']) == pid, 'startup')
+        if now >= probe:
+            _require(stopped(), 'startup_state')
+            probe = now + 10
+        time.sleep(0.2)
+
+
 def _control(*args):
     rc, _, _ = run(['/usr/bin/systemctl', *args], 310 if args[0] == 'stop' else 90)
     _require(rc == 0, args[0])
@@ -2022,12 +2038,9 @@ def _switch(p, steps):
     quiescent(new)
     steps.append('start_attempt')
     _control('start', NEW_UNIT)
-    deadline = time.monotonic() + 30
     new_pid = int(_unit()['MainPID'])
     _require(new_pid > 1 and new_pid != old_pid, 'new_pid')
-    while absent(ops):
-        _require(time.monotonic() < deadline and int(_unit()['MainPID']) == new_pid, 'startup')
-        time.sleep(0.2)
+    _await_ops(ops, new_pid, lambda: _snapshot(paths) == snapshot and absent(projection + '.fence'))
     current = check(new, new_pid)
     extra = current[len(audit):]
     _require(current.startswith(audit) and extra.count(b'\n') == 1, 'audit_delta')
