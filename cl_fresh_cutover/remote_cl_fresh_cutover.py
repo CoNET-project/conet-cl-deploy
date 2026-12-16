@@ -1806,6 +1806,122 @@ def _writers(uid, lease):
     return processes, holders
 
 
+S3_BUS = '/run/dbus/system_bus_socket'
+
+
+def _unit_obj():
+    return '/org/freedesktop/systemd1/unit/' + NEW_UNIT.replace('-', '_2d').replace('.', '_2e')
+
+
+def _bus_call(serial, dest, path, iface, member):
+    # D-Bus METHOD_CALL without body, little endian, protocol version 1.
+    import struct
+
+    def pad(data, boundary):
+        return data + b'\0' * (-len(data) % boundary)
+
+    items = []
+    for code, sig, text in ((1, 'o', path), (2, 's', iface), (3, 's', member), (6, 's', dest)):
+        head = bytes([code, 1]) + sig.encode('ascii') + b'\0'
+        items.append(pad(head, 4) + struct.pack('<I', len(text)) + text.encode('ascii') + b'\0')
+    fields = b''.join(pad(item, 8) if i < len(items) - 1 else item for i, item in enumerate(items))
+    return pad(b'l\x01\x00\x01' + struct.pack('<III', 0, serial, len(fields)) + fields, 8)
+
+
+def _bus_read(sock, serial):
+    # Reads up to 32 messages until a METHOD_RETURN or ERROR with REPLY_SERIAL == serial; returns its body.
+    import struct
+
+    def take(size):
+        data = b''
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
+            _require(chunk != b'', 'unit_ref')
+            data += chunk
+        return data
+
+    def fields(data):
+        out, pos = {}, 0
+        while pos < len(data):
+            pos += -pos % 8
+            code, slen = data[pos], data[pos + 1]
+            sig = data[pos + 2:pos + 2 + slen]
+            _require(data[pos + 2 + slen:pos + 3 + slen] == b'\0', 'unit_ref')
+            pos += 3 + slen
+            pos += -pos % 4
+            if sig in (b's', b'o'):
+                n = struct.unpack('<I', data[pos:pos + 4])[0]
+                value = data[pos + 4:pos + 4 + n]
+                _require(len(value) == n and data[pos + 4 + n:pos + 5 + n] == b'\0', 'unit_ref')
+                pos += 5 + n
+            elif sig == b'g':
+                n = data[pos]
+                value = data[pos + 1:pos + 1 + n]
+                _require(len(value) == n and data[pos + 1 + n:pos + 2 + n] == b'\0', 'unit_ref')
+                pos += 2 + n
+            elif sig == b'u':
+                value = struct.unpack('<I', data[pos:pos + 4])[0]
+                pos += 4
+            else:
+                _require(False, 'unit_ref')
+            out[code] = value
+        return out
+
+    for _ in range(32):
+        head = take(16)
+        _require(head[:1] == b'l' and head[3] == 1, 'unit_ref')
+        body_len, _serial, arr_len = struct.unpack('<III', head[4:16])
+        _require(arr_len <= 1024 and body_len <= 1024, 'unit_ref')
+        pad = (-(16 + arr_len)) % 8
+        rest = take(arr_len + pad + body_len)
+        if head[1] in (2, 3) and fields(rest[:arr_len]).get(5) == serial:
+            _require(head[1] == 2, 'unit_ref')
+            return rest[arr_len + pad:]
+    _require(False, 'unit_ref')
+
+
+def _hold():
+    # Keeps one system-bus connection holding a reference on the old unit until the new process is checked.
+    import socket
+    import struct
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(5)
+        sock.connect(S3_BUS)
+        sock.sendall(b'\0')
+        sock.sendall(b'AUTH EXTERNAL ' + str(os.geteuid()).encode().hex().encode() + b'\r\n')
+        line = b''
+        while not line.endswith(b'\r\n'):
+            _require(len(line) < 256, 'unit_ref')
+            chunk = sock.recv(1)
+            _require(chunk != b'', 'unit_ref')
+            line += chunk
+        _require(line.startswith(b'OK '), 'unit_ref')
+        sock.sendall(b'BEGIN\r\n')
+        sock.sendall(_bus_call(1, 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'Hello'))
+        body = _bus_read(sock, 1)
+        _require(len(body) >= 5 and struct.unpack('<I', body[:4])[0] + 5 == len(body) and body[-1:] == b'\0',
+                 'unit_ref')
+        peer = body[4:-1].decode('ascii')
+        _require(re.fullmatch(r':[0-9]+\.[0-9]+', peer) is not None, 'unit_ref')
+        sock.sendall(_bus_call(2, 'org.freedesktop.systemd1', _unit_obj(), 'org.freedesktop.systemd1.Unit', 'Ref'))
+        _require(_bus_read(sock, 2) == b'', 'unit_ref')
+    except Halt:
+        sock.close()
+        raise
+    except Exception:
+        sock.close()
+        _require(False, 'unit_ref')
+    return sock, peer
+
+
+def _held(name):
+    rc, out, err = run(['/usr/bin/busctl', '--system', '--no-pager', '--auto-start=no', 'get-property',
+                        'org.freedesktop.systemd1', _unit_obj(), 'org.freedesktop.systemd1.Unit', 'Refs'], 5)
+    _require(rc == 0 and err == b'' and out.startswith(b'as ') and ('"' + name + '"').encode() in out.split(),
+             'unit_ref')
+
+
 def _control(*args):
     rc, _, _ = run(['/usr/bin/systemctl', *args], 310 if args[0] == 'stop' else 90)
     _require(rc == 0, args[0])
@@ -1881,6 +1997,9 @@ def _switch(p, steps):
     _verify_release(root, S3_NEW)
     audit = check(old, old_pid)
     snapshot = _snapshot(paths)
+    hold, peer = _hold()
+    _held(peer)
+    steps.append('unit_ref_held')
     _require(check(old, old_pid) == audit and absent(projection + '.fence'), 'preflight_changed')
     steps.append('preflight_stopped')
     steps.append('stop_attempt')
@@ -1917,6 +2036,7 @@ def _switch(p, steps):
              and startup['stateSource'] == 'file' and startup['retiredPermit'] is None
              and startup['writerGeneration'] != _json.loads(audit.splitlines()[-1])['writerGeneration'], 'startup_stop')
     steps.append('new_stopped')
+    hold.close()
     steps.append('sidecar_warm_ms=' + _json.dumps(warm['ms']))
     until = time.monotonic() + 120
     files = (state, state + '.withdraw-intents.jsonl', projection)
