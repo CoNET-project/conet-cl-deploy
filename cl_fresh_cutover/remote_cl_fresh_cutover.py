@@ -1562,15 +1562,16 @@ def _on_term(signum, frame):
 # S3 switches two already staged, release-gated installations. It never runs P/B
 # or their cleanup. Source provenance, operator exclusion and approval are
 # external preconditions; an approval reference is a receipt, not authority.
-S3_OLD = 'e9ec3b30578ca184c5c99f122a36825c3df0204a'
-S3_NEW = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
+S3_OLD = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
+S3_NEW = 'e031ee36a5a00dc1656802c23a4cf2e8126da4a2'
 S3_PINS = {
-    S3_OLD: ('51f5c82cad5e5a3e96710ff6a3dbff2a2ab6c03948fa0adcbc2ad896942a070a',
-             'ea0d7b2b3357e472d19bd99cb3f7758076eed6a852cf269405f3ca4cdd87b4e3'),
-    S3_NEW: ('c97ed18a75a91035059ccee2b1504a5314c481c2b2905d2683d0075a5a0bec22',
-             '036788945e6d65ae5bfbac5c5d091ce86be4885e7f80f4e9087c44d8e190ff63')}
+    S3_OLD: ('c97ed18a75a91035059ccee2b1504a5314c481c2b2905d2683d0075a5a0bec22',
+             '036788945e6d65ae5bfbac5c5d091ce86be4885e7f80f4e9087c44d8e190ff63'),
+    S3_NEW: ('5044cb3ea0ab33394e5e1c0f8d152c9a3092c647a03dcd1487ad361c2cb97cbe',
+             '1e1df688b242aaa0ea4575bc23ff7dafc0d9040fff66490d1976f15241f8fc62')}
 S3_LOCK = 'fe9bbee8e579b82b5a16c51e1f23fa98793de394728e076705e50cb16418e627'
-S3_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_NEW[:8] + '.conf'
+S3_PRIOR_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_OLD[:8] + '.conf'
+S3_OVERRIDE = DROPIN_DIR + '/12-release-' + S3_NEW[:8] + '.conf'
 
 
 def _require(condition, reason):
@@ -1583,6 +1584,23 @@ def _trusted(path):
     _require(os.path.realpath(path) == path and st.st_uid == 0 and not st.st_mode & 0o022
              and (_stat.S_ISREG(st.st_mode) or _stat.S_ISDIR(st.st_mode)), 'untrusted_path')
     return path
+
+
+def _override(pkg):
+    return ('[Service]\nWorkingDirectory=' + pkg + '\nExecStartPre=\n'
+            'ExecStartPre=/usr/bin/sha256sum -c ' + pkg + '/MANIFEST.expected.sha256\n').encode()
+
+
+def _release_set(configs, dropins):
+    # Pure: the live drop-ins are exactly the two site-pinned release files plus the prior override, each once.
+    _require(len(dropins) == 2 and len(set(dropins)) == 2 and S3_PRIOR_OVERRIDE not in dropins
+             and S3_OVERRIDE not in dropins and sorted(configs[1:]) == sorted(dropins + [S3_PRIOR_OVERRIDE]),
+             'release_config')
+
+
+def _prior_ok(original, old):
+    # Pure: the prior override must be byte-identical to the template rendered for the old package.
+    _require(original.get(S3_PRIOR_OVERRIDE) == _override(old), 'prior_override')
 
 
 def _package(root, rev):
@@ -1680,7 +1698,8 @@ def _paths(unit, device):
     return root, paths
 
 
-def _status(path, pid, uid):
+def _status(path, pid, uid, warm=False):
+    import math
     import socket
     import struct
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -1696,6 +1715,12 @@ def _status(path, pid, uid):
         _require(reply['ok'] is True and reply['stop'] is True and reply['lane'] == 'stopped'
                  and reply['availablePermit'] is False and reply['writeUncertain'] is False
                  and reply['signer']['ready'] is True, 'status')
+        if not warm:
+            return None
+        ms = reply.get('sidecarWarmMs')
+        _require(reply.get('sidecarWarm') is True and type(ms) in (int, float)
+                 and math.isfinite(ms) and ms >= 0, 'sidecar_cold')
+        return ms
 
 
 def _read(path):
@@ -1727,7 +1752,7 @@ def _snapshot(paths):
     return hashlib.sha256(raw).digest(), digest.digest()
 
 
-def _audit(state, pid):
+def _audit(state, pid, legacy=False):
     raw = _read(state + '.stop-audit.jsonl')
     _require(raw.endswith(b'\n'), 'audit_tail')
     rows = [_json.loads(line) for line in raw.splitlines()]
@@ -1735,11 +1760,14 @@ def _audit(state, pid):
     generation = rows[first]['writerGeneration']
     _require(re.fullmatch('[0-9a-f]{32}', generation), 'generation')
     pending = False
+    prev = None
     for row in rows[first:]:
         event = row['event']
         _require(row['pid'] == pid and generation and row['writerGeneration'] == generation
                  and row['stop'] is (event != 'release.applied'), 'audit_identity')
-        if event == 'release.requested':
+        if legacy and event == 'stop.engaged' and pending and prev == 'release.requested':
+            pending = False
+        elif event == 'release.requested':
             _require(not pending, 'multiple_requests')
             pending = True
         elif event == 'release.applied':
@@ -1747,6 +1775,7 @@ def _audit(state, pid):
             pending = False
         else:
             _require(event in ('startup.stop', 'stop.engaged'), 'audit_event')
+        prev = event
     _require(not pending and rows[-1]['stop'] is True, 'request_pending')
     return raw
 
@@ -1805,10 +1834,11 @@ def _switch(p, steps):
     lease_id = os.lstat(lease)
     _require(lease_id.st_nlink == 1 and lease_id.st_uid == uid and _stat.S_IMODE(lease_id.st_mode) == 0o640,
              'lease_owner')
-    _require(sorted(configs[1:]) == dropins, 'release_config')
+    _release_set(configs, dropins)
     original = {path: _read(_trusted(path)) for path in configs}
-    override = ('[Service]\nWorkingDirectory=' + new + '\nExecStartPre=\n'
-                'ExecStartPre=/usr/bin/sha256sum -c ' + new + '/MANIFEST.expected.sha256\n').encode()
+    _prior_ok(original, old)
+    override = _override(new)
+    warm = {}
 
     def check(pkg, pid):
         u = _unit()
@@ -1842,7 +1872,9 @@ def _switch(p, steps):
                  and all(_stat.S_ISSOCK(os.lstat(k).st_mode) for k in (challenge, ops)), 'live')
         owner = _json.loads(_read(lock + '/owner.json'))
         _require(owner['pid'] == pid and owner['ledger'] == state, 'owner')
-        _status(ops, pid, uid)
+        warm['ms'] = _status(ops, pid, uid, warm=(pkg == new))
+        if pkg == old and pid == old_pid:
+            return _audit(state, pid, legacy=True)
         return _audit(state, pid)
 
     _verify_release(root, S3_OLD)
@@ -1856,7 +1888,7 @@ def _switch(p, steps):
 
     def quiescent(pkg):
         check(pkg, 0)
-        _require(_snapshot(paths) == snapshot and _audit(state, old_pid) == audit, 'old_changed')
+        _require(_snapshot(paths) == snapshot and _audit(state, old_pid, legacy=True) == audit, 'old_changed')
         check(pkg, 0)
         _require(absent(projection + '.fence'), 'stop')
 
@@ -1885,6 +1917,7 @@ def _switch(p, steps):
              and startup['stateSource'] == 'file' and startup['retiredPermit'] is None
              and startup['writerGeneration'] != _json.loads(audit.splitlines()[-1])['writerGeneration'], 'startup_stop')
     steps.append('new_stopped')
+    steps.append('sidecar_warm_ms=' + _json.dumps(warm['ms']))
     until = time.monotonic() + 120
     files = (state, state + '.withdraw-intents.jsonl', projection)
     baseline = tuple(os.lstat(k) for k in files)
