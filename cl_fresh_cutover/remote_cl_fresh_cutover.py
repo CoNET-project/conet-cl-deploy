@@ -1562,8 +1562,8 @@ def _on_term(signum, frame):
 # S3 switches two already staged, release-gated installations. It never runs P/B
 # or their cleanup. Source provenance, operator exclusion and approval are
 # external preconditions; an approval reference is a receipt, not authority.
-S3_OLD = '187d2625f4c8f6dc2eb6c09ff12cc7271d0762f6'
-S3_NEW = '1cf113daac6bf894a3eb293f7f1fa8dadbf533ac'
+S3_OLD = '1cf113daac6bf894a3eb293f7f1fa8dadbf533ac'
+S3_NEW = '0b94affeafd71d0c793f6c38a5f03559a491aca7'
 S3_EARLIER = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
 S3_SECOND = 'e031ee36a5a00dc1656802c23a4cf2e8126da4a2'
 S3_THIRD = '81229584f0c247ccd72727cbf4a5c046ea22820f'
@@ -1571,11 +1571,12 @@ S3_FOURTH = '55685b96604868ee288a891f4117e236858e6f84'
 S3_FIFTH = 'ebe5ea4a1183159c90ff217b8c69e34bd9c78ee1'
 S3_SIXTH = '169c48abe6d1739f9dca392cd268e0e71f7903f7'
 S3_SEVENTH = 'da890a48875501895b2b1027e96ba0eabe70924c'
+S3_EIGHTH = '187d2625f4c8f6dc2eb6c09ff12cc7271d0762f6'
 S3_PINS = {
-    S3_OLD: ('4b0fa7572c38def5fda43796c898c187862279f3c8f384f24a06b18ce9e1bb94',
-             'a7559ef0ae9fe160f3a471ae289c486a39c2bd92d0cd8bfa89ebfd3baf8c1a74'),
-    S3_NEW: ('afb30aa78d624d7fcc355f725643052a924bce80ef2097ac907eec790868c17c',
-             '56395a5241c5ba3a6e5907e978584d6287ec340f345695574f3841ba82b8340d')}
+    S3_OLD: ('afb30aa78d624d7fcc355f725643052a924bce80ef2097ac907eec790868c17c',
+             '56395a5241c5ba3a6e5907e978584d6287ec340f345695574f3841ba82b8340d'),
+    S3_NEW: ('a5c0aecb705630313aeb27eaeb3560830d410e68213a0b99b62789ebd4215dec',
+             '7abf85104055919e8ac6e163f83c50ec6f903533d72bc8c14558386bad8a9eac')}
 S3_LOCK = 'fe9bbee8e579b82b5a16c51e1f23fa98793de394728e076705e50cb16418e627'
 S3_EARLIER_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_EARLIER[:8] + '.conf'
 S3_SECOND_OVERRIDE = DROPIN_DIR + '/12-release-' + S3_SECOND[:8] + '.conf'
@@ -1584,8 +1585,9 @@ S3_FOURTH_OVERRIDE = DROPIN_DIR + '/14-release-' + S3_FOURTH[:8] + '.conf'
 S3_FIFTH_OVERRIDE = DROPIN_DIR + '/15-release-' + S3_FIFTH[:8] + '.conf'
 S3_SIXTH_OVERRIDE = DROPIN_DIR + '/16-release-' + S3_SIXTH[:8] + '.conf'
 S3_SEVENTH_OVERRIDE = DROPIN_DIR + '/17-release-' + S3_SEVENTH[:8] + '.conf'
-S3_PRIOR_OVERRIDE = DROPIN_DIR + '/18-release-' + S3_OLD[:8] + '.conf'
-S3_OVERRIDE = DROPIN_DIR + '/19-release-' + S3_NEW[:8] + '.conf'
+S3_EIGHTH_OVERRIDE = DROPIN_DIR + '/18-release-' + S3_EIGHTH[:8] + '.conf'
+S3_PRIOR_OVERRIDE = DROPIN_DIR + '/19-release-' + S3_OLD[:8] + '.conf'
+S3_OVERRIDE = DROPIN_DIR + '/20-release-' + S3_NEW[:8] + '.conf'
 
 
 def _require(condition, reason):
@@ -1606,20 +1608,21 @@ def _override(pkg):
 
 
 def _release_set(configs, dropins):
-    # Pure: the live drop-ins are exactly the two site-pinned release files plus the 11 through 18 overrides, each once, with no 19.
+    # Pure: the live drop-ins are exactly the two site-pinned release files plus the 11 through 19 overrides, each once, with no 20 release override.
     _require(len(dropins) == 2 and len(set(dropins)) == 2
              and not {S3_EARLIER_OVERRIDE, S3_SECOND_OVERRIDE, S3_THIRD_OVERRIDE, S3_FOURTH_OVERRIDE,
-                      S3_FIFTH_OVERRIDE, S3_SIXTH_OVERRIDE, S3_SEVENTH_OVERRIDE, S3_PRIOR_OVERRIDE,
-                      S3_OVERRIDE} & set(dropins)
+                      S3_FIFTH_OVERRIDE, S3_SIXTH_OVERRIDE, S3_SEVENTH_OVERRIDE, S3_EIGHTH_OVERRIDE,
+                      S3_PRIOR_OVERRIDE, S3_OVERRIDE} & set(dropins)
              and sorted(configs[1:]) == sorted(dropins + [S3_EARLIER_OVERRIDE, S3_SECOND_OVERRIDE,
                                                           S3_THIRD_OVERRIDE, S3_FOURTH_OVERRIDE,
                                                           S3_FIFTH_OVERRIDE, S3_SIXTH_OVERRIDE,
-                                                          S3_SEVENTH_OVERRIDE, S3_PRIOR_OVERRIDE]),
+                                                          S3_SEVENTH_OVERRIDE, S3_EIGHTH_OVERRIDE,
+                                                          S3_PRIOR_OVERRIDE]),
              'release_config')
 
 
-def _prior_ok(original, old, earlier, second, third, fourth, fifth, sixth, seventh):
-    # Pure: the 18, 11, 12, 13, 14, 15, 16 and 17 overrides must be byte-identical to the templates rendered for the old, earlier, second, third, fourth, fifth, sixth and seventh packages.
+def _prior_ok(original, old, earlier, second, third, fourth, fifth, sixth, seventh, eighth):
+    # Pure: the 19, 11, 12, 13, 14, 15, 16, 17 and 18 overrides must be byte-identical to the templates rendered for the old, earlier, second, third, fourth, fifth, sixth, seventh and eighth packages.
     _require(original.get(S3_PRIOR_OVERRIDE) == _override(old), 'prior_override')
     _require(original.get(S3_EARLIER_OVERRIDE) == _override(earlier), 'prior_override')
     _require(original.get(S3_SECOND_OVERRIDE) == _override(second), 'prior_override')
@@ -1628,6 +1631,7 @@ def _prior_ok(original, old, earlier, second, third, fourth, fifth, sixth, seven
     _require(original.get(S3_FIFTH_OVERRIDE) == _override(fifth), 'prior_override')
     _require(original.get(S3_SIXTH_OVERRIDE) == _override(sixth), 'prior_override')
     _require(original.get(S3_SEVENTH_OVERRIDE) == _override(seventh), 'prior_override')
+    _require(original.get(S3_EIGHTH_OVERRIDE) == _override(eighth), 'prior_override')
 
 
 def _package(root, rev):
@@ -1993,6 +1997,7 @@ def _switch(p, steps):
     fifth = _package(root, S3_FIFTH)
     sixth = _package(root, S3_SIXTH)
     seventh = _package(root, S3_SEVENTH)
+    eighth = _package(root, S3_EIGHTH)
     configs = [UNIT_PATH] + unit['DropInPaths'].split()
     _require(len(set(configs)) == len(configs) and all(k.startswith(DROPIN_DIR + '/') for k in configs[1:]),
              'dropins')
@@ -2002,7 +2007,7 @@ def _switch(p, steps):
              'lease_owner')
     _release_set(configs, dropins)
     original = {path: _read(_trusted(path)) for path in configs}
-    _prior_ok(original, old, earlier, second, third, fourth, fifth, sixth, seventh)
+    _prior_ok(original, old, earlier, second, third, fourth, fifth, sixth, seventh, eighth)
     override = _override(new)
     warm = {}
 
