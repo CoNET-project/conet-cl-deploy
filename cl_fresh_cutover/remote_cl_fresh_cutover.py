@@ -2125,13 +2125,22 @@ def _stage_s3(raw):
     return rc
 
 
-# ---------- S57-R2PREP: split restart. S3S stops the old unit, S3A archives its residue, S3T starts the new unit ----------
+# ---------- Split restart stages: S3S stops the old unit, S3A archives its residue, S3T starts the new unit ----------
 # Each stage prints one JSON line {stage, verdict, steps, reason, record}. The record holds digests, integers,
 # booleans and fixed words only; paths are never printed. The stages reuse the release, writer and status helpers.
 
 S3X_OK = {'S3S': 'OLD_STOPPED', 'S3A': 'ARCHIVED', 'S3T': 'STOP_VERIFIED'}
 S3X_FENCE_MARK = b'CONET_CLAIM_STOP_FENCE_V1\n'
-S3X_LEDGER_FIELDS = frozenset(['signerControl.stop', 'lastProcessedBlock', 'updatedAt'])
+# Ledger paths the start may change. The two cursors must also equal the ledger's paid-through block (ledger_cursor).
+S3X_LEDGER_FIELDS = frozenset(['signerControl.stop', 'updatedAt', 'metrics.lastHistoryCursor',
+                               'metrics.lastRealtimeCursor'])
+# Projection paths the start may change. After the start the projection must equal the stop-only document.
+S3X_PROJECTION_FIELDS = frozenset(['version', 'writer', 'signerControl.stop'])
+# Metrics keys the current ledger writer emits. Any other key is refused before the old unit is stopped.
+S3X_KNOWN_METRICS = frozenset(['historicalBlocksScannedTotal', 'realtimeBlocksScannedTotal',
+                               'historicalPendingFlushed', 'realtimePendingFlushed', 'lastHistoryCursor',
+                               'lastRealtimeCursor', 'updatedAt', 'explicitHolds', 'unusableIndexRows',
+                               'laneIntentSidecarId'])
 S3X_DIGESTS = ('state', 'sidecar', 'projection', 'audit')
 S3X_EXIT_STATES = (('inactive', 'dead', 'success', '1', '0'), ('failed', 'failed', 'exit-code', '1', '2'))
 S3X_SHOW_KEYS = ('ActiveState SubState Result MainPID ExecMainPID ExecMainCode ExecMainStatus '
@@ -2268,7 +2277,7 @@ def _s3x_context(p, unit, old_pid, started):
     state, projection, lease, challenge, ops = paths
     user = unit['User']
     uid = pwd.getpwnam(user).pw_uid
-    _require(uid > 0 and old_pid > 1 and started > 0, 'initial')
+    _require(uid > 0 and old_pid > 1 and started >= 0, 'initial')
     lock = os.path.join(os.path.dirname(state), '.' + os.path.basename(state) + '.claim-writer-lock')
     old, new = _package(root, S3_OLD), _package(root, S3_NEW)
     configs = [UNIT_PATH] + unit['DropInPaths'].split()
@@ -2311,15 +2320,47 @@ def _s3x_after_stop(ctx, before, record):
     record['result'] = u['Result']
 
 
+def _s3x_idle_unit(unit, old_pid):
+    # Shared by S3A and S3T. The old unit is not running: ExecMainPID is the old PID, or 0 once systemd has
+    # reaped it after a clean exit.
+    _require(unit['ActiveState'] not in ('active', 'activating') and unit['MainPID'] == '0', 'unit_state')
+    if int(unit['ExecMainPID']) == old_pid:
+        return
+    _require(int(unit['ExecMainPID']) == 0 and
+             (unit['ActiveState'], unit['SubState'], unit['Result']) == ('inactive', 'dead', 'success'),
+             'unit_state')
+
+
+def _s3x_precheck(raw):
+    # Run before the old unit is stopped. Each refusal here would otherwise halt the start stage at its ledger check.
+    ledger = _json.loads(raw)
+    control = ledger.get('signerControl')
+    permit = control.get('permit') if isinstance(control, dict) else None
+    _require(not (isinstance(permit, dict) and permit.get('status') == 'available'), 'permit_available')
+    metrics = ledger.get('metrics', {})
+    _require(isinstance(metrics, dict) and set(metrics) <= S3X_KNOWN_METRICS, 'metrics_key')
+    for row in ledger.get('settleIntents') or []:
+        if not isinstance(row, dict) or row.get('status') != 'broadcast':
+            continue
+        job = row.get('clJob')
+        skipped = job.get('skippedRows') if isinstance(job, dict) else None
+        keys = row.get('eventKeys')
+        if not isinstance(skipped, list) or not skipped or not isinstance(keys, list) or not keys:
+            continue
+        terminal = {str(r.get('eventKey') or '').lower() for r in (job.get('paidRows') or []) + skipped}
+        _require(not all(str(k or '').lower() in terminal for k in keys), 'intent_reclass')
+
+
 def _s3x_stage_s3s(p, steps, record, mark):
     _s3x_params(p, 'S3S')
     unit = _unit()
+    _require(int(unit['ExecMainStartTimestampMonotonic']) > 0, 'initial')
     ctx = _s3x_context(p, unit, int(unit['MainPID']), int(unit['ExecMainStartTimestampMonotonic']))
     _require(absent(S3_OVERRIDE), 'override_present')
     _verify_release(ctx['root'], S3_OLD)
     _verify_release(ctx['root'], S3_NEW)
     _s3x_live(ctx, ctx['old'], ctx['old_pid'], ctx['original'])
-    before, _ = _s3x_snapshot(ctx['paths'])
+    before, before_data = _s3x_snapshot(ctx['paths'])
     steps.append('preflight_live')
     hold, peer = _hold()
     try:
@@ -2328,6 +2369,8 @@ def _s3x_stage_s3s(p, steps, record, mark):
         _s3x_live(ctx, ctx['old'], ctx['old_pid'], ctx['original'])
         _require(_s3x_snapshot(ctx['paths'])[0] == before, 'preflight_changed')
         steps.append('preflight_stopped')
+        _s3x_precheck(before_data['state'])
+        steps.append('precheck_ok')
         record.update(before)
         record['old_pid'] = ctx['old_pid']
         mark['phase'] = 'after_stop'
@@ -2344,8 +2387,7 @@ def _s3x_stage_s3s(p, steps, record, mark):
 def _s3x_stage_s3a(p, steps, record, mark):
     _s3x_params(p, 'S3A')
     unit = _s3x_unit()
-    _require(unit['ActiveState'] not in ('active', 'activating') and unit['MainPID'] == '0'
-             and int(unit['ExecMainPID']) == p['old_pid'], 'unit_state')
+    _s3x_idle_unit(unit, p['old_pid'])
     ctx = _s3x_context(p, unit, p['old_pid'], int(unit['ExecMainStartTimestampMonotonic']))
     _require(absent('/proc/%d' % ctx['old_pid']), 'proc_alive')
     _require(_writers(ctx['uid'], ctx['lease']) == (set(), []), 'writer_left')
@@ -2409,8 +2451,7 @@ def _s3x_same(a, b):
 def _s3x_stage_s3t(p, steps, record, mark):
     _s3x_params(p, 'S3T')
     unit = _s3x_unit()
-    _require(unit['ActiveState'] not in ('active', 'activating') and unit['MainPID'] == '0'
-             and int(unit['ExecMainPID']) == p['old_pid'], 'unit_state')
+    _s3x_idle_unit(unit, p['old_pid'])
     ctx = _s3x_context(p, unit, p['old_pid'], int(unit['ExecMainStartTimestampMonotonic']))
     fence = ctx['projection'] + '.fence'
     for path in (fence, ctx['lock'], ctx['challenge'], ctx['ops']):
@@ -2446,12 +2487,15 @@ def _s3x_stage_s3t(p, steps, record, mark):
     record['new_pid'] = new_pid
     steps.append('started')
     deadline = time.monotonic() + S3_STARTUP_WAIT
+    next_sidecar = 0.0
     while absent(ctx['ops']):
         _require(time.monotonic() < deadline, 'startup_wait')
         _require(int(_s3x_unit()['MainPID']) == new_pid, 'startup_pid')
-        _require(absent(fence), 'fence_appeared')
-        _require(hashlib.sha256(_read(side)).hexdigest() == sidecar_sha, 'sidecar_moved')
+        if time.monotonic() >= next_sidecar:
+            _require(hashlib.sha256(_read(side)).hexdigest() == sidecar_sha, 'sidecar_moved')
+            next_sidecar = time.monotonic() + 10
         time.sleep(0.2)
+    _require(absent(fence), 'fence_left')
     steps.append('ops_up')
     warm = _status(ctx['ops'], new_pid, ctx['uid'], warm=True)
     record['sidecar_warm_ms'] = int(round(warm))
@@ -2472,11 +2516,15 @@ def _s3x_stage_s3t(p, steps, record, mark):
     ledger_post = _json.loads(_read(ctx['state']))
     diffs = _s3x_diff(_json.loads(ledger_pre), ledger_post)
     _require(set(diffs) <= S3X_LEDGER_FIELDS and ledger_post['signerControl']['stop'] is True, 'ledger_fields')
+    cursor_block = ledger_post['catchupPaidThrough']['block']
+    metrics_post = ledger_post['metrics']
+    _require(all(type(metrics_post.get(k)) is int and metrics_post.get(k) == cursor_block
+                 for k in ('lastHistoryCursor', 'lastRealtimeCursor')), 'ledger_cursor')
     record['ledger_changed_fields'] = len(diffs)
     steps.append('ledger_fields_ok')
     projection_post = _json.loads(_read(ctx['projection']))
     _require(projection_post == {'version': 2, 'signerControl': {'stop': True}}
-             and set(_s3x_diff(_json.loads(projection_pre), projection_post)) <= {'signerControl.stop'},
+             and set(_s3x_diff(_json.loads(projection_pre), projection_post)) <= S3X_PROJECTION_FIELDS,
              'projection_fields')
     steps.append('projection_fields_ok')
     _require(hashlib.sha256(_read(side)).hexdigest() == sidecar_sha, 'sidecar_moved')
