@@ -1563,7 +1563,7 @@ def _on_term(signum, frame):
 # or their cleanup. Source provenance, operator exclusion and approval are
 # external preconditions; an approval reference is a receipt, not authority.
 S3_OLD = '1cf113daac6bf894a3eb293f7f1fa8dadbf533ac'
-S3_NEW = '0b94affeafd71d0c793f6c38a5f03559a491aca7'
+S3_NEW = '52b537d2078e5c13a8b79e96e5d4c100fe352ac0'
 S3_EARLIER = '4b5de583d3596a2f5b0023b3a3306aafc151fb0f'
 S3_SECOND = 'e031ee36a5a00dc1656802c23a4cf2e8126da4a2'
 S3_THIRD = '81229584f0c247ccd72727cbf4a5c046ea22820f'
@@ -1575,8 +1575,8 @@ S3_EIGHTH = '187d2625f4c8f6dc2eb6c09ff12cc7271d0762f6'
 S3_PINS = {
     S3_OLD: ('afb30aa78d624d7fcc355f725643052a924bce80ef2097ac907eec790868c17c',
              '56395a5241c5ba3a6e5907e978584d6287ec340f345695574f3841ba82b8340d'),
-    S3_NEW: ('a5c0aecb705630313aeb27eaeb3560830d410e68213a0b99b62789ebd4215dec',
-             '7abf85104055919e8ac6e163f83c50ec6f903533d72bc8c14558386bad8a9eac')}
+    S3_NEW: ('56bc078ef8548368fc99d046d4d2840f66c36a12df9993cac119fad78a02b741',
+             'cdb5a30eeeb63b92e4dae66863b85b397cf2e651aaefa70352b9700f1bf40a8a')}
 S3_LOCK = 'fe9bbee8e579b82b5a16c51e1f23fa98793de394728e076705e50cb16418e627'
 S3_EARLIER_OVERRIDE = DROPIN_DIR + '/11-release-' + S3_EARLIER[:8] + '.conf'
 S3_SECOND_OVERRIDE = DROPIN_DIR + '/12-release-' + S3_SECOND[:8] + '.conf'
@@ -2125,6 +2125,417 @@ def _stage_s3(raw):
     return rc
 
 
+# ---------- S57-R2PREP: split restart. S3S stops the old unit, S3A archives its residue, S3T starts the new unit ----------
+# Each stage prints one JSON line {stage, verdict, steps, reason, record}. The record holds digests, integers,
+# booleans and fixed words only; paths are never printed. The stages reuse the release, writer and status helpers.
+
+S3X_OK = {'S3S': 'OLD_STOPPED', 'S3A': 'ARCHIVED', 'S3T': 'STOP_VERIFIED'}
+S3X_FENCE_MARK = b'CONET_CLAIM_STOP_FENCE_V1\n'
+S3X_LEDGER_FIELDS = frozenset(['signerControl.stop', 'lastProcessedBlock', 'updatedAt'])
+S3X_DIGESTS = ('state', 'sidecar', 'projection', 'audit')
+S3X_EXIT_STATES = (('inactive', 'dead', 'success', '1', '0'), ('failed', 'failed', 'exit-code', '1', '2'))
+S3X_SHOW_KEYS = ('ActiveState SubState Result MainPID ExecMainPID ExecMainCode ExecMainStatus '
+                 'ExecMainStartTimestampMonotonic ExecMainExitTimestampMonotonic Job ControlPID NeedDaemonReload '
+                 'FragmentPath DropInPaths WorkingDirectory Environment User ExecStart ExecStartPre '
+                 'NRestarts Restart').split()
+
+
+def _s3x_params(p, stage):
+    base = {'stage', 'approval_ref', 'from', 'to', 'script_sha256', 'site_file', 'site_sha256'}
+    keys = base if stage == 'S3S' else base | {'old_pid', 'state_sha256', 'sidecar_sha256',
+                                              'projection_sha256', 'audit_sha256'}
+    ref = p.get('approval_ref')
+    _require(set(p) == keys and p['stage'] == stage and p['from'] == S3_OLD and p['to'] == S3_NEW
+             and p['script_sha256'] == sha256_file(__file__)
+             and isinstance(ref, str) and re.fullmatch('CL-R6-%s-[0-9]{8}T[0-9]{4}Z' % stage, ref) is not None,
+             'approval')
+    time.strptime(ref.split('-', 3)[3], '%Y%m%dT%H%MZ')
+    if stage != 'S3S':
+        _require(type(p['old_pid']) is int and p['old_pid'] > 1, 'params_pid')
+        for name in S3X_DIGESTS:
+            value = p[name + '_sha256']
+            _require(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None, 'params_digest')
+
+
+def _s3x_flag(doc):
+    control = doc.get('signerControl') if isinstance(doc, dict) else None
+    if not isinstance(control, dict) or 'stop' not in control:
+        return 'absent'
+    if control['stop'] is True:
+        return 'true'
+    if control['stop'] is False:
+        return 'false'
+    return 'other'
+
+
+def _s3x_sidecar_bound(raw, ledger):
+    # Same binding as _snapshot: the header line carries a checksum of its body and the ledger's sidecar id.
+    _require(b'\n' in raw[:4097], 'sidecar_header')
+    first = raw[:raw.index(b'\n') + 1]
+    parts = first[:-1].split(b'\t')
+    _require(len(parts) == 2, 'sidecar_header')
+    checksum, body = parts
+    header = _json.loads(body)
+    _require(hashlib.sha256(body).hexdigest().encode() == checksum and header['kind'] == 'header'
+             and re.fullmatch('[a-f0-9]{32,128}', header['id']) is not None
+             and header['id'] == ledger['metrics']['laneIntentSidecarId'], 'sidecar_binding')
+
+
+def _s3x_snapshot(paths):
+    # Digests, sizes and line counts of the four state files, the stop flags, and the fence. No semantic gate.
+    state, projection = paths[0], paths[1]
+    side = state + '.withdraw-intents.jsonl'
+    audit = state + '.stop-audit.jsonl'
+    data = {'state': _read(state), 'sidecar': _read(side), 'projection': _read(projection), 'audit': _read(audit)}
+    rec = {}
+    for name in S3X_DIGESTS:
+        rec[name + '_sha256'] = hashlib.sha256(data[name]).hexdigest()
+        rec[name + '_bytes'] = len(data[name])
+        rec[name + '_lines'] = data[name].count(b'\n')
+    ledger = _json.loads(data['state'])
+    rec['ledger_stop'] = _s3x_flag(ledger)
+    rec['projection_stop'] = _s3x_flag(_json.loads(data['projection']))
+    _s3x_sidecar_bound(data['sidecar'], ledger)
+    fence = projection + '.fence'
+    rec['fence_present'] = not absent(fence)
+    rec['fence_sha256'] = hashlib.sha256(_read(fence)).hexdigest() if rec['fence_present'] else 'none'
+    return rec, data
+
+
+def _s3x_strip(rec):
+    return {k: v for k, v in rec.items() if not k.startswith('fence')}
+
+
+def _s3x_match_params(rec, p):
+    for name in S3X_DIGESTS:
+        _require(rec[name + '_sha256'] == p[name + '_sha256'], 'digest_params')
+
+
+def _s3x_diff(a, b, prefix=''):
+    # Dotted paths where two parsed JSON documents differ, including added or removed keys.
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = []
+        for key in sorted(set(a) | set(b)):
+            name = prefix + '.' + key if prefix else key
+            if key not in a or key not in b:
+                out.append(name)
+            else:
+                out.extend(_s3x_diff(a[key], b[key], name))
+        return out
+    if type(a) is type(b) and a == b:
+        return []
+    return [prefix or '<root>']
+
+
+def _s3x_unit():
+    rc, out, _ = run(['/usr/bin/systemctl', 'show', '--all', '--no-pager', '-p', ','.join(S3X_SHOW_KEYS), NEW_UNIT], 15)
+    _require(rc == 0, 'show_rc')
+    unit = parse_kv(out.decode())
+    _require(set(unit) == set(S3X_SHOW_KEYS) and unit['FragmentPath'] == UNIT_PATH and unit['Restart'] == 'no'
+             and unit['NeedDaemonReload'] == 'no' and unit['NRestarts'] == '0', 'show_fields')
+    return unit
+
+
+def _s3x_effective(u, pkg, files, lease, forbidden, user):
+    _require(sorted([UNIT_PATH] + u['DropInPaths'].split()) == sorted(files)
+             and all(_read(_trusted(k)) == v for k, v in files.items())
+             and u['WorkingDirectory'] == pkg and u['User'] == user and forbidden not in u['Environment']
+             and u['ExecStart'].count('argv[]=') == 1
+             and re.search(r'argv\[\]=/usr/bin/flock --no-fork -n ' + re.escape(lease) +
+                           r' /[\w./-]+/node -r \./signer/dist/src/noWebSocket\.js \./resident-entry\.mjs ;',
+                           u['ExecStart']) is not None
+             and u['ExecStartPre'].count('argv[]=') == 1
+             and 'argv[]=/usr/bin/sha256sum -c ' + pkg + '/MANIFEST.expected.sha256 ;' in u['ExecStartPre'],
+             'effective_config')
+
+
+def _s3x_live(ctx, pkg, pid, files):
+    u = _s3x_unit()
+    _s3x_effective(u, pkg, files, ctx['lease'], ctx['old'], ctx['user'])
+    _require(int(u['MainPID']) == pid and _writers(ctx['uid'], ctx['lease']) == ({pid}, [pid]), 'writer')
+    fresh = int(u['ExecMainStartTimestampMonotonic'])
+    _require(u['ActiveState'] == 'active' and u['SubState'] == 'running' and int(u['ExecMainPID']) == pid
+             and (fresh == ctx['started'] if pid == ctx['old_pid'] else fresh > ctx['started'])
+             and os.readlink('/proc/%d/cwd' % pid) == pkg and _stat.S_ISDIR(os.lstat(ctx['lock']).st_mode)
+             and all(_stat.S_ISSOCK(os.lstat(k).st_mode) for k in (ctx['challenge'], ctx['ops'])), 'live')
+    owner = _json.loads(_read(ctx['lock'] + '/owner.json'))
+    _require(owner['pid'] == pid and owner['ledger'] == ctx['state'], 'owner')
+
+
+def _s3x_context(p, unit, old_pid, started):
+    device, dropins = _site(p)
+    root, paths = _paths(unit, device)
+    state, projection, lease, challenge, ops = paths
+    user = unit['User']
+    uid = pwd.getpwnam(user).pw_uid
+    _require(uid > 0 and old_pid > 1 and started > 0, 'initial')
+    lock = os.path.join(os.path.dirname(state), '.' + os.path.basename(state) + '.claim-writer-lock')
+    old, new = _package(root, S3_OLD), _package(root, S3_NEW)
+    configs = [UNIT_PATH] + unit['DropInPaths'].split()
+    _require(len(set(configs)) == len(configs) and all(k.startswith(DROPIN_DIR + '/') for k in configs[1:]),
+             'dropins')
+    _require(_stat.S_ISREG(os.lstat(lease).st_mode), 'lease_type')
+    lease_id = os.lstat(lease)
+    _require(lease_id.st_nlink == 1 and lease_id.st_uid == uid and _stat.S_IMODE(lease_id.st_mode) == 0o640,
+             'lease_owner')
+    _release_set(configs, dropins)
+    original = {path: _read(_trusted(path)) for path in configs}
+    _prior_ok(original, old, *(_package(root, rev) for rev in (S3_EARLIER, S3_SECOND, S3_THIRD, S3_FOURTH,
+                                                               S3_FIFTH, S3_SIXTH, S3_SEVENTH, S3_EIGHTH)))
+    return {'root': root, 'paths': paths, 'state': state, 'projection': projection, 'lease': lease,
+            'challenge': challenge, 'ops': ops, 'lock': lock, 'user': user, 'uid': uid, 'old': old, 'new': new,
+            'old_pid': old_pid, 'started': started, 'original': original}
+
+
+def _s3x_after_stop(ctx, before, record):
+    u = _s3x_unit()
+    _require((u['ActiveState'], u['SubState'], u['Result'], u['ExecMainCode'], u['ExecMainStatus'])
+             in S3X_EXIT_STATES, 'exit_state')
+    old_pid, started = ctx['old_pid'], ctx['started']
+    _require(u['MainPID'] == '0' and int(u['ExecMainPID']) == old_pid
+             and int(u['ExecMainStartTimestampMonotonic']) == started
+             and int(u['ExecMainExitTimestampMonotonic']) > started, 'exit_proof')
+    _require(absent('/proc/%d' % old_pid), 'proc_alive')
+    _require(_writers(ctx['uid'], ctx['lease']) == (set(), []), 'writer_left')
+    after, _ = _s3x_snapshot(ctx['paths'])
+    _require(_s3x_strip(after) == _s3x_strip(before), 'state_changed')
+    _require(absent(ctx['ops']), 'ops_residue')
+    lock_present = not absent(ctx['lock'])
+    if lock_present:
+        _require(_stat.S_ISDIR(os.lstat(ctx['lock']).st_mode)
+                 and _json.loads(_read(ctx['lock'] + '/owner.json'))['pid'] == old_pid, 'owner_residue')
+    record['lock_present'] = lock_present
+    record['challenge_present'] = not absent(ctx['challenge'])
+    record['exit_code'] = int(u['ExecMainCode'])
+    record['exit_status'] = int(u['ExecMainStatus'])
+    record['result'] = u['Result']
+
+
+def _s3x_stage_s3s(p, steps, record, mark):
+    _s3x_params(p, 'S3S')
+    unit = _unit()
+    ctx = _s3x_context(p, unit, int(unit['MainPID']), int(unit['ExecMainStartTimestampMonotonic']))
+    _require(absent(S3_OVERRIDE), 'override_present')
+    _verify_release(ctx['root'], S3_OLD)
+    _verify_release(ctx['root'], S3_NEW)
+    _s3x_live(ctx, ctx['old'], ctx['old_pid'], ctx['original'])
+    before, _ = _s3x_snapshot(ctx['paths'])
+    steps.append('preflight_live')
+    hold, peer = _hold()
+    try:
+        _held(peer)
+        steps.append('unit_ref_held')
+        _s3x_live(ctx, ctx['old'], ctx['old_pid'], ctx['original'])
+        _require(_s3x_snapshot(ctx['paths'])[0] == before, 'preflight_changed')
+        steps.append('preflight_stopped')
+        record.update(before)
+        record['old_pid'] = ctx['old_pid']
+        mark['phase'] = 'after_stop'
+        rc, _, _ = run(['/usr/bin/systemctl', 'stop', NEW_UNIT], 310)
+        record['stop_rc'] = rc
+        steps.append('stop_attempted')
+        _s3x_after_stop(ctx, before, record)
+        steps.append('exit_proven')
+    finally:
+        hold.close()
+    return S3X_OK['S3S']
+
+
+def _s3x_stage_s3a(p, steps, record, mark):
+    _s3x_params(p, 'S3A')
+    unit = _s3x_unit()
+    _require(unit['ActiveState'] not in ('active', 'activating') and unit['MainPID'] == '0'
+             and int(unit['ExecMainPID']) == p['old_pid'], 'unit_state')
+    ctx = _s3x_context(p, unit, p['old_pid'], int(unit['ExecMainStartTimestampMonotonic']))
+    _require(absent('/proc/%d' % ctx['old_pid']), 'proc_alive')
+    _require(_writers(ctx['uid'], ctx['lease']) == (set(), []), 'writer_left')
+    _require(absent(S3_OVERRIDE), 'override_present')
+    _require(absent(ctx['ops']), 'ops_present')
+    snap, _ = _s3x_snapshot(ctx['paths'])
+    _s3x_match_params(snap, p)
+    fence = ctx['projection'] + '.fence'
+    if not absent(fence):
+        _require(_read(fence) == S3X_FENCE_MARK, 'fence_content')
+    if not absent(ctx['lock']):
+        _require(_json.loads(_read(ctx['lock'] + '/owner.json'))['pid'] == ctx['old_pid'], 'owner_residue')
+    residues = []
+    for name, path in (('fence', fence), ('lock', ctx['lock']), ('challenge', ctx['challenge'])):
+        if not absent(path):
+            residues.append((name, path))
+    stamp = p['approval_ref'].split('-', 3)[3]
+    archive_dirs = {}
+    for name, path in residues:
+        st = os.lstat(path)
+        if _stat.S_ISREG(st.st_mode):
+            digest = sha256_file(path)
+        elif _stat.S_ISDIR(st.st_mode):
+            digest = sha256_file(path + '/owner.json')
+        elif _stat.S_ISSOCK(st.st_mode):
+            digest = 'sock'
+        else:
+            _require(False, 'residue_type')
+        parent = os.path.dirname(path)
+        if parent not in archive_dirs:
+            arch = os.path.join(parent, '.s57-archive-' + stamp)
+            _require(not os.path.lexists(arch), 'archive_exists')
+            os.mkdir(arch)
+            archive_dirs[parent] = arch
+        dest = os.path.join(archive_dirs[parent], os.path.basename(path))
+        _require(not os.path.lexists(dest), 'archive_target')
+        mark['phase'] = 'archive'
+        os.rename(path, dest)
+        moved = os.lstat(dest)
+        _require(absent(path) and _stat.S_IFMT(moved.st_mode) == _stat.S_IFMT(st.st_mode), 'archive_move')
+        if _stat.S_ISREG(st.st_mode):
+            _require(sha256_file(dest) == digest, 'archive_digest')
+        elif _stat.S_ISDIR(st.st_mode):
+            _require(sha256_file(dest + '/owner.json') == digest, 'archive_digest')
+        record['archive_' + name] = digest
+        steps.append('archived_' + name)
+    after, _ = _s3x_snapshot(ctx['paths'])
+    _s3x_match_params(after, p)
+    _require(_s3x_strip(after) == _s3x_strip(snap), 'in_place_changed')
+    record.update(_s3x_strip(after))
+    record['old_pid'] = ctx['old_pid']
+    record['archived_count'] = len(residues)
+    return S3X_OK['S3A']
+
+
+def _s3x_same(a, b):
+    return (a.st_dev, a.st_ino, a.st_size, a.st_mtime_ns, a.st_ctime_ns) == \
+        (b.st_dev, b.st_ino, b.st_size, b.st_mtime_ns, b.st_ctime_ns)
+
+
+def _s3x_stage_s3t(p, steps, record, mark):
+    _s3x_params(p, 'S3T')
+    unit = _s3x_unit()
+    _require(unit['ActiveState'] not in ('active', 'activating') and unit['MainPID'] == '0'
+             and int(unit['ExecMainPID']) == p['old_pid'], 'unit_state')
+    ctx = _s3x_context(p, unit, p['old_pid'], int(unit['ExecMainStartTimestampMonotonic']))
+    fence = ctx['projection'] + '.fence'
+    for path in (fence, ctx['lock'], ctx['challenge'], ctx['ops']):
+        _require(absent(path), 'residue_left')
+    _require(absent(S3_OVERRIDE), 'override_present')
+    _require(absent('/proc/%d' % ctx['old_pid']), 'proc_alive')
+    _require(_writers(ctx['uid'], ctx['lease']) == (set(), []), 'writer_left')
+    snap, data = _s3x_snapshot(ctx['paths'])
+    _s3x_match_params(snap, p)
+    _verify_release(ctx['root'], S3_OLD)
+    _verify_release(ctx['root'], S3_NEW)
+    steps.append('preflight_ok')
+    files = dict(ctx['original'])
+    override = _override(ctx['new'])
+    with open(S3_OVERRIDE, 'xb') as f:
+        f.write(override)
+        f.flush()
+        os.fsync(f.fileno())
+    _control('daemon-reload')
+    _verify_release(ctx['root'], S3_NEW)
+    files[S3_OVERRIDE] = override
+    _s3x_effective(_s3x_unit(), ctx['new'], files, ctx['lease'], ctx['old'], ctx['user'])
+    steps.append('override_written')
+    side = ctx['state'] + '.withdraw-intents.jsonl'
+    sidecar_sha = snap['sidecar_sha256']
+    ledger_pre, projection_pre, audit_pre = data['state'], data['projection'], data['audit']
+    mark['phase'] = 'after_start'
+    rc, _, _ = run(['/usr/bin/systemctl', 'start', NEW_UNIT], 90)
+    record['start_rc'] = rc
+    _require(rc == 0, 'start_rc')
+    new_pid = int(_s3x_unit()['MainPID'])
+    _require(new_pid > 1 and new_pid != ctx['old_pid'], 'new_pid')
+    record['new_pid'] = new_pid
+    steps.append('started')
+    deadline = time.monotonic() + S3_STARTUP_WAIT
+    while absent(ctx['ops']):
+        _require(time.monotonic() < deadline, 'startup_wait')
+        _require(int(_s3x_unit()['MainPID']) == new_pid, 'startup_pid')
+        _require(absent(fence), 'fence_appeared')
+        _require(hashlib.sha256(_read(side)).hexdigest() == sidecar_sha, 'sidecar_moved')
+        time.sleep(0.2)
+    steps.append('ops_up')
+    warm = _status(ctx['ops'], new_pid, ctx['uid'], warm=True)
+    record['sidecar_warm_ms'] = int(round(warm))
+    _s3x_live(ctx, ctx['new'], new_pid, files)
+    steps.append('status_live_ok')
+    audit_now = _read(ctx['state'] + '.stop-audit.jsonl')
+    _require(audit_now.startswith(audit_pre) and len(audit_now) > len(audit_pre), 'audit_prefix')
+    extra = audit_now[len(audit_pre):]
+    _require(extra.count(b'\n') == 1 and extra.endswith(b'\n'), 'audit_delta')
+    row = _json.loads(extra)
+    last = _json.loads(audit_pre.splitlines()[-1])
+    _require(row.get('event') == 'startup.stop' and row.get('pid') == new_pid and row.get('stop') is True
+             and row.get('stateSource') == 'file' and row.get('retiredPermit') is None
+             and type(row.get('previousStop')) is bool and row.get('writerGeneration') != last.get('writerGeneration')
+             and re.fullmatch('[0-9a-f]{32}', str(row.get('writerGeneration'))) is not None, 'startup_stop')
+    record['previous_stop'] = row['previousStop']
+    steps.append('audit_delta_ok')
+    ledger_post = _json.loads(_read(ctx['state']))
+    diffs = _s3x_diff(_json.loads(ledger_pre), ledger_post)
+    _require(set(diffs) <= S3X_LEDGER_FIELDS and ledger_post['signerControl']['stop'] is True, 'ledger_fields')
+    record['ledger_changed_fields'] = len(diffs)
+    steps.append('ledger_fields_ok')
+    projection_post = _json.loads(_read(ctx['projection']))
+    _require(projection_post == {'version': 2, 'signerControl': {'stop': True}}
+             and set(_s3x_diff(_json.loads(projection_pre), projection_post)) <= {'signerControl.stop'},
+             'projection_fields')
+    steps.append('projection_fields_ok')
+    _require(hashlib.sha256(_read(side)).hexdigest() == sidecar_sha, 'sidecar_moved')
+    _s3x_sidecar_bound(_read(side), ledger_post)
+    steps.append('sidecar_unchanged')
+    files_stat = (ctx['state'], side, ctx['projection'])
+    baseline = tuple(os.lstat(k) for k in files_stat)
+    until = time.monotonic() + 120
+    while True:
+        _require(all(_s3x_same(a, os.lstat(k)) for a, k in zip(baseline, files_stat)), 'continuity_stat')
+        _require(absent(fence), 'continuity_fence')
+        _status(ctx['ops'], new_pid, ctx['uid'], warm=True)
+        _s3x_live(ctx, ctx['new'], new_pid, files)
+        _require(_read(ctx['state'] + '.stop-audit.jsonl') == audit_now, 'continuity_audit')
+        if time.monotonic() >= until:
+            break
+        time.sleep(min(10, max(0, until - time.monotonic())))
+    steps.append('observed_120s')
+    _verify_release(ctx['root'], S3_NEW)
+    final, _ = _s3x_snapshot(ctx['paths'])
+    for key, value in final.items():
+        record['after_' + key] = value
+    return S3X_OK['S3T']
+
+
+def _s3x_halt_verdict(stage, phase):
+    if stage == 'S3S':
+        return 'HALTED_AFTER_STOP' if phase == 'after_stop' else 'HALTED_IN_PLACE'
+    if stage == 'S3T':
+        return 'HALTED_NEW_IN_STOP' if phase == 'after_start' else 'HALTED_IN_PLACE'
+    return 'HALTED_IN_PLACE'
+
+
+def _stage_s3x(raw):
+    import fcntl
+    stage = raw['stage']
+    steps, record, mark = [], {}, {'phase': 'before'}
+    handlers = {'S3S': _s3x_stage_s3s, 'S3A': _s3x_stage_s3a, 'S3T': _s3x_stage_s3t}
+    verdict, reason = None, 'unknown'
+    try:
+        fd = os.open(_trusted(DROPIN_DIR), os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            verdict = handlers[stage](raw, steps, record, mark)
+            reason = 'ok'
+        finally:
+            os.close(fd)
+    except Halt as h:
+        reason = h.code
+    except Exception as exc:
+        reason = 'uncertain_' + type(exc).__name__
+    if verdict is None:
+        verdict = _s3x_halt_verdict(stage, mark['phase'])
+    print(_json.dumps({'stage': stage, 'verdict': verdict, 'steps': steps, 'reason': reason, 'record': record},
+                      sort_keys=True, separators=(',', ':')))
+    return 0 if verdict == S3X_OK[stage] else 3
+
+
+
 def main(argv):
     global BUDGET
     if len(argv) != 2:
@@ -2134,6 +2545,8 @@ def main(argv):
     raw = None
     try:
         raw = _json.loads(argv[1])
+        if isinstance(raw, dict) and raw.get('stage') in ('S3S', 'S3A', 'S3T'):
+            return _stage_s3x(raw)
         if isinstance(raw, dict) and raw.get('stage') == 'S3':
             return _stage_s3(raw)
         p = validate_params(raw)
