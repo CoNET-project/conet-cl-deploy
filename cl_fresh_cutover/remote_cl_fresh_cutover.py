@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""CL fresh daemon cutover, remote stage tool r6.3.
+"""CL fresh daemon cutover, remote stage tool.
 
 Public script. It references only public endpoints (GitHub, rpc1, publicrpc). It contains no private host, path,
 account or key location. The on-chain contract address it checks is a public value.
@@ -153,11 +153,11 @@ UNIT_SET_KEYS = frozenset([
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK', 'CONET_VALIDATOR_DEPOSIT_REDEEM',
     'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B',
 ])
-# r6.3.5: CONET_CLAIM_BOOT_ID is the boot identity of the present boot. The v1 unit gets it through %b because it
+# CONET_CLAIM_BOOT_ID is the boot identity of the present boot. The v1 unit gets it through %b because it
 # sets ProcSubset=pid. The new unit does not set ProcSubset=pid and the daemon reads the kernel's boot_id, so the
 # value is ignored: not copied, not checked, never printed. B7 refuses a unit that sets ProcSubset=pid.
 V1_ONLY_IGNORED_ENV = frozenset(['CONET_CLAIM_BOOT_ID'])
-# Daemon-read names that v1 Environment= may carry only after a reviewed tool revision. Empty at r6.3.
+# Daemon-read names that v1 Environment= may carry only after a reviewed tool revision. Empty for now.
 REVIEWED_V1_ENV_EXTRA = frozenset()
 FORBIDDEN_ENV = ['CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE',
                  'CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOWLIST_FILE', 'CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH',
@@ -169,7 +169,7 @@ SIGNER_CALL_TOKENS = ['signer_fenceClTicket', 'signer_getClPayment', 'signer_sen
 # Environment names whose values must match the daemon's own format rules (clPaymentHttps.ts). Format only.
 FORMAT_ENV = ['CONET_VALIDATOR_CL_PAYMENT_TLS_PORT', 'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_NAME',
               'CONET_VALIDATOR_CL_PAYMENT_TLS_SERVER_CERT_SHA256']
-# Names copied from v1 Environment= into the new unit as explicit Environment= lines (r6.3).
+# Names copied from v1 Environment= into the new unit as explicit Environment= lines.
 COPY_KEYS = frozenset(REQUIRED_ENV + CRED_PATH_ENV + FORMAT_ENV + ['CONET_VALIDATOR_DEPOSIT_RPC_URL',
                                                                    'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY',
                                                                    'CONET_VALIDATOR_BEACON_REST_URL'])
@@ -178,7 +178,7 @@ UNSAFE_VALUE_RE = re.compile(r'[\s"\'\\%$]|[^\x21-\x7e]')
 
 
 def unsafe_value(v):
-    """True when a value must not be written into a unit line (N1: printable ASCII only, minus quoting characters)."""
+    """True when a value must not be written into a unit line (printable ASCII only, minus quoting characters)."""
     return UNSAFE_VALUE_RE.search(v) is not None
 APPROVAL_RE = re.compile(r'CL-R6-([PB])-([0-9]{8}T[0-9]{4}Z)')
 DEPOSIT_KEY = 'CONET_VALIDATOR_DEPOSIT_RPC_URL'
@@ -186,8 +186,6 @@ KEY_ARRAY_KEY = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY'
 BEACON_KEY = 'CONET_VALIDATOR_BEACON_REST_URL'
 VALUE_ENV = FORMAT_ENV + [DEPOSIT_KEY, KEY_ARRAY_KEY, BEACON_KEY]
 BEACON_PROBE_TIMEOUT = 10
-# Test seams. Production leaves ROOTFS empty; the test suite replaces run(), run_to_file(), sleep() and _rpc().
-ROOTFS = ''
 CTX = {}
 BUDGET = None
 ROOT_OWNER = (0, 0)
@@ -220,10 +218,6 @@ class Budget:
         if left <= 0:
             raise Halt('budget_exhausted')
         return min(cap, left)
-
-
-def fs(path):
-    return ROOTFS + path
 
 
 def run(argv, cap, env=None, cwd=None, stdin=None):
@@ -304,7 +298,7 @@ def sysctl_show(unit, props):
 
 def lstat_or_none(path):
     try:
-        return os.lstat(fs(path))
+        return os.lstat(path)
     except FileNotFoundError:
         return None
 
@@ -312,7 +306,7 @@ def lstat_or_none(path):
 def absent(path):
     """True only when the path is confirmed absent. Any other error is a failure, never absence."""
     try:
-        os.lstat(fs(path))
+        os.lstat(path)
         return False
     except FileNotFoundError:
         return True
@@ -503,9 +497,9 @@ def ancestor_pids():
         seen.add(pid)
         found.append(pid)
         try:
-            with open(fs('/proc/%d/stat' % pid), 'rb') as f:
+            with open('/proc/%d/stat' % pid, 'rb') as f:
                 stat = f.read(4096).decode('utf-8', 'replace')
-            with open(fs('/proc/%d/cmdline' % pid), 'rb') as f:
+            with open('/proc/%d/cmdline' % pid, 'rb') as f:
                 cmd = f.read(65536).decode('utf-8', 'replace')
             pid = int(stat.rsplit(')', 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
@@ -518,11 +512,11 @@ def ancestor_pids():
 def _proc_cmdlines(tokens, exclude=frozenset()):
     """Yields (pid, cmdline) for processes whose cmdline holds a token. Excluded pids are skipped. Only a vanished
     process is skipped; an unreadable one is an uncertain result."""
-    for name in os.listdir(fs('/proc')):
+    for name in os.listdir('/proc'):
         if not name.isdigit() or int(name) in exclude:
             continue
         try:
-            with open(fs('/proc/%s/cmdline' % name), 'rb') as f:
+            with open('/proc/%s/cmdline' % name, 'rb') as f:
                 cmd = f.read(65536).decode('utf-8', 'replace')
         except FileNotFoundError:
             continue
@@ -548,12 +542,12 @@ def chk_no_process(p):
     return {'matched_processes': 0}
 
 
-# r6.3.2: template units (name contains "@.", e.g. "getty@.service") cannot be shown by systemctl show
+# Template units (name contains "@.", e.g. "getty@.service") cannot be shown by systemctl show
 # (systemd 259 rejects them and the whole batch fails). They are read with systemctl cat instead, and their
 # dependency lines are matched against the two units under test. A "%" specifier in a dependency token is read
 # as a wildcard, so a token that could name either unit counts as a referrer (fail closed).
 TEMPLATE_RE = re.compile(r'[^@\s/]+@\.[^@\s/]+')
-# r6.3.4: a unit other than the two under test is a referrer only through its forward properties (it names
+# A unit other than the two under test is a referrer only through its forward properties (it names
 # one of them). The reverse properties of other units (system.slice RequiredBy, for example) are not checked:
 # every service implicitly requires system.slice, so they always list the v1 unit. The v1 unit itself is the
 # opposite case: any reverse property that names another unit means something pulls it.
@@ -572,7 +566,7 @@ def _unit_text_logical_lines(text):
     buf = None
     for raw in text.splitlines():
         piece = raw.strip()
-        # r6.3.3: comment lines are dropped before continuation joining, as systemd does
+        # Comment lines are dropped before continuation joining, as systemd does
         if piece[:1] in ('#', ';'):
             continue
         if buf is not None:
@@ -604,7 +598,7 @@ def _template_dep_tokens(text):
         if key not in wanted:
             continue
         for tok in re.split(r'[\s,]+', value.strip()):
-            # r6.3.3: quotes around a token are removed before matching (systemd unquotes dependency words)
+            # Quotes around a token are removed before matching (systemd unquotes dependency words)
             tok = tok.strip('\'"').lstrip('-!').strip('\'"')
             if tok:
                 yield tok
@@ -710,7 +704,7 @@ def chk_listener_switch(p):
     for name, _cmd in _proc_cmdlines(LISTENER_TOKENS, ancestor_pids()):
         seen += 1
         try:
-            with open(fs('/proc/%s/environ' % name), 'rb') as f:
+            with open('/proc/%s/environ' % name, 'rb') as f:
                 env = dict(x.split('=', 1) for x in f.read(262144).decode('utf-8', 'replace').split('\0') if '=' in x)
         except OSError:
             raise Halt('listener_environ_unreadable')
@@ -786,7 +780,7 @@ def check_tls_material_file(path, v1, label):
 
 
 def chk_v1_env_and_credentials(p):
-    """r6.3: the v1 configuration is read from its effective Environment= (systemctl show), not from a file.
+    """The v1 configuration is read from its effective Environment= (systemctl show), not from a file.
     Only whitelisted names keep their values in memory. UNIT_SET names are skipped. Values are never printed."""
     rc, out, _ = run(['/usr/bin/systemctl', 'show', '--no-pager', '-p', 'Environment', V1_UNIT], 30)
     if rc != 0:
@@ -839,9 +833,9 @@ def chk_v1_env_and_credentials(p):
         if not val.startswith('/'):
             raise Halt('credential_not_absolute_path')
         if k in KEY_CRED_LABEL:
-            st = check_private_key_file(fs(val), v1, KEY_CRED_LABEL[k])
+            st = check_private_key_file(val, v1, KEY_CRED_LABEL[k])
         else:
-            st = check_tls_material_file(fs(val), v1, TLS_CRED_LABEL[k])
+            st = check_tls_material_file(val, v1, TLS_CRED_LABEL[k])
         facts['cred_' + k] = {'absolute_path': True, 'owner': owner_name(st.st_uid),
                               'mode': oct(_stat.S_IMODE(st.st_mode))}
     if cred.get('CONET_VALIDATOR_CL_PAYMENT_TLS_KEY') == cred.get('CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY'):
@@ -854,9 +848,9 @@ def chk_v1_env_and_credentials(p):
 
 def chk_state_mount(p):
     parent = p['state_dir']
-    while not os.path.exists(fs(parent)):
+    while not os.path.exists(parent):
         parent = os.path.dirname(parent)
-    rc, out, _ = run(['/usr/bin/findmnt', '-T', fs(parent), '-n', '-o', 'SOURCE,FSTYPE'], 30)
+    rc, out, _ = run(['/usr/bin/findmnt', '-T', parent, '-n', '-o', 'SOURCE,FSTYPE'], 30)
     if rc != 0:
         raise Halt('state_mount_unknown')
     parts = out.decode('utf-8', 'strict').split()
@@ -897,7 +891,7 @@ def chk_github(p):
 
 
 def stop_dir_of(p):
-    """r6.3: the stop directory is created by stage B and holds projection, lease and challenge socket."""
+    """The stop directory is created by stage B and holds projection, lease and challenge socket."""
     return os.path.dirname(p['projection_file'])
 
 
@@ -934,7 +928,7 @@ def chk_parent_dirs(p):
 def chk_tools(p):
     versions = {}
     node = CTX['node']
-    if not os.access(fs(node), os.X_OK):
+    if not os.access(node, os.X_OK):
         raise Halt('node_not_executable')
     for name, argv in (('node', [node, '--version']), ('flock', ['/usr/bin/flock', '--version']),
                        ('sha256sum', ['/usr/bin/sha256sum', '--version']), ('git', ['/usr/bin/git', '--version']),
@@ -944,7 +938,7 @@ def chk_tools(p):
             raise Halt('tool_missing_%s' % name)
         versions[name] = out.decode('utf-8', 'replace').strip().splitlines()[0][:80] if out else ''
     npm = os.path.join(os.path.dirname(node), 'npm')
-    if not os.access(fs(npm), os.X_OK):
+    if not os.access(npm, os.X_OK):
         raise Halt('npm_missing_next_to_node')
     CTX['npm'] = npm
     return versions
@@ -1021,7 +1015,7 @@ def chk_chain(p):
 
 
 def _beacon_get(url):
-    """One GET with no proxy. Returns (status, body bytes). Test seam for the beacon probe."""
+    """One GET with no proxy. Returns (status, body bytes)."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(urllib.request.Request(url, method='GET'), timeout=BEACON_PROBE_TIMEOUT) as r:
         return r.status, r.read(65536)
@@ -1187,7 +1181,7 @@ def stage_p(p, steps):
 
 
 def write_exclusive(path, data, mode, uid, gid):
-    fd = os.open(fs(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         os.write(fd, data)
         os.fchown(fd, uid, gid)
@@ -1207,57 +1201,57 @@ def stage_b(p, steps, facts):
     rroot = release_root(p)
     src = rroot + '/src'
     pkg_src = src + '/' + PKG_REL
-    home = fs(rroot)
+    home = rroot
     env_home = {'HOME': home}
     # B1: clone the daemon repository and check out the frozen commit
-    os.mkdir(fs(rroot), 0o750)
-    os.chown(fs(rroot), uid, gid)
+    os.mkdir(rroot, 0o750)
+    os.chown(rroot, uid, gid)
     rc, _, _ = run(as_user(user, ['/usr/bin/git', 'clone', '--no-checkout', '--branch', DAEMON_BRANCH,
-                                  DAEMON_REPO_URL, fs(src)], home), 240,
+                                  DAEMON_REPO_URL, src], home), 240,
                    env={'GIT_TERMINAL_PROMPT': '0', 'HOME': home})
     if rc != 0:
         raise Halt('B1_clone_failed')
-    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'checkout', '--detach', EXPECTED_COMMIT], home),
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', src, 'checkout', '--detach', EXPECTED_COMMIT], home),
                    120, env=env_home)
-    rc2, head, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'rev-parse', 'HEAD'], home), 30, env=env_home)
+    rc2, head, _ = run(as_user(user, ['/usr/bin/git', '-C', src, 'rev-parse', 'HEAD'], home), 30, env=env_home)
     if rc != 0 or head.decode().strip() != EXPECTED_COMMIT:
         raise Halt('B1_head_mismatch')
-    rc3, dirty, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'status', '--porcelain'], home), 60, env=env_home)
+    rc3, dirty, _ = run(as_user(user, ['/usr/bin/git', '-C', src, 'status', '--porcelain'], home), 60, env=env_home)
     if rc3 != 0 or dirty.strip():
         raise Halt('B1_worktree_dirty')
     steps.append({'id': 'B1', 'name': 'clone at frozen commit', 'result': 'PASS'})
     # B2: clean dependency tree from the lock file
     nm_src = rroot + '/nm-src'
-    os.mkdir(fs(nm_src), 0o750)
-    os.chown(fs(nm_src), uid, gid)
+    os.mkdir(nm_src, 0o750)
+    os.chown(nm_src, uid, gid)
     for f in ('package.json', 'package-lock.json'):
-        shutil.copy(fs(src + '/' + f), fs(nm_src + '/' + f))
-        os.chown(fs(nm_src + '/' + f), uid, gid)
+        shutil.copy(src + '/' + f, nm_src + '/' + f)
+        os.chown(nm_src + '/' + f, uid, gid)
     rc, _, _ = run(as_user(user, [CTX['npm'], 'ci', '--ignore-scripts', '--no-audit', '--no-fund',
-                                  '--cache', fs(rroot + '/npm-cache')], home), 600,
-                   env={'HOME': home, 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=fs(nm_src))
+                                  '--cache', rroot + '/npm-cache'], home), 600,
+                   env={'HOME': home, 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'}, cwd=nm_src)
     if rc != 0:
         raise Halt('B2_npm_ci_failed')
     steps.append({'id': 'B2', 'name': 'npm ci from lock file', 'result': 'PASS'})
     # B3: frozen-source check on a full archive written to a file (no capture buffer), extracted, then checked
     export = rroot + '/export'
     archive = rroot + '/frozen.tar'
-    os.mkdir(fs(export), 0o750)
-    os.chown(fs(export), uid, gid)
-    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', fs(src), 'archive', '--output', fs(archive), EXPECTED_COMMIT],
+    os.mkdir(export, 0o750)
+    os.chown(export, uid, gid)
+    rc, _, _ = run(as_user(user, ['/usr/bin/git', '-C', src, 'archive', '--output', archive, EXPECTED_COMMIT],
                            home), 120, env=env_home)
     if rc != 0:
         raise Halt('B3_archive_failed')
     # Extract as the service user. --no-same-owner so root-owned archive members do not stay root;
     # modes from git archive are kept (no --no-same-permissions): they are already safe for a v1 tree.
-    rc, _, _ = run(as_user(user, ['/usr/bin/tar', '-x', '--no-same-owner', '-f', fs(archive), '-C', fs(export)],
+    rc, _, _ = run(as_user(user, ['/usr/bin/tar', '-x', '--no-same-owner', '-f', archive, '-C', export],
                            home), 120)
     if rc != 0:
         raise Halt('B3_extract_failed')
     gate_log = rroot + '/frozen-gate.log'
-    rc = run_to_file(as_user(user, [CTX['node'], fs(export + '/' + GATE_REL), fs(export), '--work',
-                                    fs(rroot + '/frozen-work')], home), 120, fs(gate_log))
-    with open(fs(gate_log), 'rb') as f:
+    rc = run_to_file(as_user(user, [CTX['node'], export + '/' + GATE_REL, export, '--work',
+                                    rroot + '/frozen-work'], home), 120, gate_log)
+    with open(gate_log, 'rb') as f:
         gate_out = f.read()
     stripped = gate_out.rstrip()
     last_line = stripped.rsplit(b'\n', 1)[-1] if stripped else b''
@@ -1268,65 +1262,65 @@ def stage_b(p, steps, facts):
     outs = []
     for tag in ('out1', 'out2'):
         out_dir = rroot + '/' + tag
-        os.mkdir(fs(out_dir), 0o750)
-        os.chown(fs(out_dir), uid, gid)
+        os.mkdir(out_dir, 0o750)
+        os.chown(out_dir, uid, gid)
         log = rroot + '/build-' + tag + '.log'
-        rc = run_to_file(as_user(user, ['/bin/bash', PKG_REL + '/build.sh'], home), 420, fs(log),
-                         env={'HOME': home, 'OUT': fs(out_dir), 'NM': fs(nm_src + '/node_modules'),
+        rc = run_to_file(as_user(user, ['/bin/bash', PKG_REL + '/build.sh'], home), 420, log,
+                         env={'HOME': home, 'OUT': out_dir, 'NM': nm_src + '/node_modules',
                               'VERIFY_NWS': '1', 'PATH': os.path.dirname(CTX['node']) + ':/usr/bin:/bin'},
-                         cwd=fs(src))
-        with open(fs(log), 'rb') as f:
+                         cwd=src)
+        with open(log, 'rb') as f:
             text = f.read()
         if rc != 0 or b'REPRODUCED:' not in text:
             raise Halt('B4_build_not_reproduced_%s' % tag)
         outs.append(out_dir + '/cl-payout-v2')
-    if tree_hash(fs(outs[0])) != tree_hash(fs(outs[1])):
+    if tree_hash(outs[0]) != tree_hash(outs[1]):
         raise Halt('B4_two_builds_differ')
     steps.append({'id': 'B4', 'name': 'build twice, trees equal', 'result': 'PASS'})
     # B5: promote the built package; dependencies move beside it so runtime module resolution finds them.
     # Ownership must match the unit User=/Group= (WorkingDirectory + ExecStartPre sha256sum run as that user).
     pkg = rroot + '/cl-payout-v2'
-    shutil.copytree(fs(outs[0]), fs(pkg), symlinks=True)
-    facts['package_tree_sha256'] = tree_hash(fs(pkg))
-    os.rename(fs(nm_src + '/node_modules'), fs(pkg + '/node_modules'))
-    shutil.copy(fs(src + '/' + MANIFEST_REL), fs(pkg + '/MANIFEST.expected.sha256'))
-    pkg_fs = fs(pkg)
+    shutil.copytree(outs[0], pkg, symlinks=True)
+    facts['package_tree_sha256'] = tree_hash(pkg)
+    os.rename(nm_src + '/node_modules', pkg + '/node_modules')
+    shutil.copy(src + '/' + MANIFEST_REL, pkg + '/MANIFEST.expected.sha256')
+    pkg_fs = pkg
     os.lchown(pkg_fs, uid, gid)
     for dirpath, dirnames, filenames in os.walk(pkg_fs, followlinks=False):
         for name in dirnames:
             os.lchown(os.path.join(dirpath, name), uid, gid)
         for name in filenames:
             os.lchown(os.path.join(dirpath, name), uid, gid)
-    rc, _, _ = run(['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], 300, cwd=fs(pkg))
+    rc, _, _ = run(['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], 300, cwd=pkg)
     if rc != 0:
         raise Halt('B5_manifest_check_failed')
     rc, _, _ = run(as_user(user, ['/usr/bin/sha256sum', '-c', '--quiet', 'MANIFEST.expected.sha256'], home),
-                   300, cwd=fs(pkg))
+                   300, cwd=pkg)
     if rc != 0:
         raise Halt('B5_manifest_not_readable_by_service_user')
     steps.append({'id': 'B5', 'name': 'package promoted, manifest OK', 'result': 'PASS'})
-    # B6a (r6.3): stop directory = dirname(projection_file). Owner v1 user, group projection_gid, mode 2710.
+    # B6a: stop directory = dirname(projection_file). Owner v1 user, group projection_gid, mode 2710.
     stop_dir = stop_dir_of(p)
-    os.mkdir(fs(stop_dir), 0o700)
+    os.mkdir(stop_dir, 0o700)
     CTX['stop_dir_created'] = True
-    os.chown(fs(stop_dir), uid, p['projection_gid'])
-    os.chmod(fs(stop_dir), 0o2710)
-    st = os.stat(fs(stop_dir))
+    os.chown(stop_dir, uid, p['projection_gid'])
+    os.chmod(stop_dir, 0o2710)
+    st = os.stat(stop_dir)
     if st.st_uid != uid or st.st_gid != p['projection_gid'] or _stat.S_IMODE(st.st_mode) != 0o2710:
         raise Halt('B6_stop_dir_readback')
     steps.append({'id': 'B6a', 'name': 'stop directory created, readback', 'result': 'PASS'})
     # B6: state dir (0700) and lease file (0640, group = projection gid)
-    os.mkdir(fs(p['state_dir']), 0o700)
-    os.chown(fs(p['state_dir']), uid, gid)
-    os.chmod(fs(p['state_dir']), 0o700)
+    os.mkdir(p['state_dir'], 0o700)
+    os.chown(p['state_dir'], uid, gid)
+    os.chmod(p['state_dir'], 0o700)
     CTX['state_dir_created'] = True
     write_exclusive(p['lease_file'], b'', 0o640, uid, p['projection_gid'])
     CTX['lease_created'] = True
     steps.append({'id': 'B6', 'name': 'state dir and lease created', 'result': 'PASS'})
     # B7: unit from the template in the pinned daemon source. Credentials are referenced in place, not copied.
-    # r6.3: the v1 values are written as explicit Environment= lines (no EnvironmentFile line at all).
-    # r6.3.1 (N5): placeholders are substituted first, then the Environment= lines are inserted.
-    with open(fs(src + '/' + TEMPLATE_REL), 'r', encoding='utf-8') as f:
+    # The v1 values are written as explicit Environment= lines (no EnvironmentFile line at all).
+    # Placeholders are substituted first, then the Environment= lines are inserted.
+    with open(src + '/' + TEMPLATE_REL, 'r', encoding='utf-8') as f:
         tpl = f.read()
     tpl = tpl.replace('<SERVICE_USER>', user).replace('<SERVICE_GROUP>', group)
     tpl = tpl.replace('<PACKAGE_DIR>', pkg).replace('<LEASE_FILE>', p['lease_file']).replace('<NODE_BIN>', CTX['node'])
@@ -1360,14 +1354,14 @@ def stage_b(p, steps, facts):
         raise Halt('B7_unit_render_incomplete')
     if unit.count('Environment=') != len(env_lines) + len(extra.split('\n')) + tpl.count('Environment='):
         raise Halt('B7_unit_render_incomplete')
-    # r6.3.5: a unit with ProcSubset=pid needs CONET_CLAIM_BOOT_ID, which this tool does not pass; the daemon would
+    # A unit with ProcSubset=pid needs CONET_CLAIM_BOOT_ID, which this tool does not pass; the daemon would
     # refuse to start (CLAIM_WRITER_BOOT_ID_UNAVAILABLE). Checked per line, ignoring case and surrounding spaces.
     if any(re.sub(r'\s*=\s*', '=', ln.strip()).lower() == 'procsubset=pid' for ln in unit.split('\n')):
         raise Halt('B7_template_procsubset_pid')
     write_exclusive(UNIT_PATH, unit.encode(), 0o644, ROOT_OWNER[0], ROOT_OWNER[1])
     CTX['unit_installed'] = True
-    if not os.path.isdir(fs(DROPIN_DIR)):
-        os.mkdir(fs(DROPIN_DIR), 0o755)
+    if not os.path.isdir(DROPIN_DIR):
+        os.mkdir(DROPIN_DIR, 0o755)
         CTX['dropin_dir_created'] = True
     drop = '[Service]\nEnvironment=CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B=%d\n' % FRESH_B
     CTX['dropin_sha'] = hashlib.sha256(drop.encode()).hexdigest()
@@ -1384,7 +1378,7 @@ def stage_b(p, steps, facts):
         raise Halt('B8_readback_unit_fields')
     if rb.get('User') != user or rb.get('Group') != group or DROPIN not in rb.get('DropInPaths', ''):
         raise Halt('B8_readback_identity_or_dropin')
-    with open(fs(DROPIN), 'rb') as f:
+    with open(DROPIN, 'rb') as f:
         if hashlib.sha256(f.read()).hexdigest() != CTX['dropin_sha']:
             raise Halt('B8_dropin_content_changed')
     steps.append({'id': 'B8', 'name': 'daemon-reload and readback', 'result': 'PASS'})
@@ -1403,7 +1397,7 @@ def start_and_readback(p, steps, facts):
     while time.monotonic() < deadline:
         sleep(5)
         st = sysctl_show(NEW_UNIT, ['ActiveState'])
-        if st.get('ActiveState') in ('failed', 'inactive') or os.path.exists(fs(p['state_file'])):
+        if st.get('ActiveState') in ('failed', 'inactive') or os.path.exists(p['state_file']):
             break
     sleep(20)
     st = sysctl_show(NEW_UNIT, ['ActiveState', 'SubState', 'Result', 'ExecMainStatus'])
@@ -1421,10 +1415,10 @@ def start_and_readback(p, steps, facts):
     facts['journal'] = {'fresh_start_b_seen': 'fresh_start_b' in text,
                         'catchup_b_seen': 'catchupB=%d' % FRESH_B in text,
                         'refusal_marker_seen': 'refusing to start' in text or 'configuration refused' in text}
-    facts['state_file_present'] = os.path.exists(fs(p['state_file']))
+    facts['state_file_present'] = os.path.exists(p['state_file'])
     if not facts['state_file_present']:
         raise Halt('B10_state_file_absent_after_start')
-    with open(fs(p['state_file']), 'r', encoding='utf-8') as f:
+    with open(p['state_file'], 'r', encoding='utf-8') as f:
         raw = f.read()
     doc = _json.loads(raw)
     facts['state'] = {'version': doc.get('version'), 'catchup_block': (doc.get('catchupPaidThrough') or {}).get('block')}
@@ -1444,7 +1438,7 @@ def start_and_readback(p, steps, facts):
         raise Halt('B10_startup_receipt_mismatch')
     if row.get('intents') != {}:
         raise Halt('B10_intents_present_after_start')
-    proj = fs(p['projection_file'])
+    proj = p['projection_file']
     if not os.path.exists(proj):
         raise Halt('B10b_projection_absent')
     with open(proj, 'r', encoding='utf-8') as f:
@@ -1457,7 +1451,7 @@ def start_and_readback(p, steps, facts):
 
 def startup_audit(p):
     """Last startup.stop row of the stop-audit file (the daemon's own startup receipt)."""
-    path = fs(p['state_file'] + '.stop-audit.jsonl')
+    path = p['state_file'] + '.stop-audit.jsonl'
     if not os.path.exists(path):
         return None
     rows = []
@@ -1481,22 +1475,22 @@ def fence_present(p):
 def cleanup_dropin(steps, facts):
     """Removes only the drop-in this tool wrote (hash checked). Always attempted after a start or a halt."""
     try:
-        if os.path.exists(fs(DROPIN)):
-            with open(fs(DROPIN), 'rb') as f:
+        if os.path.exists(DROPIN):
+            with open(DROPIN, 'rb') as f:
                 if hashlib.sha256(f.read()).hexdigest() != CTX.get('dropin_sha'):
                     raise Halt('B11_dropin_changed_not_removed')
-            os.remove(fs(DROPIN))
+            os.remove(DROPIN)
         rc, _, _ = run(['/usr/bin/systemctl', 'daemon-reload'], 60)
         if rc != 0:
             raise Halt('B11_daemon_reload_failed')
         rb = sysctl_show(NEW_UNIT, ['DropInPaths'])
-        if DROPIN in rb.get('DropInPaths', '') or os.path.exists(fs(DROPIN)):
+        if DROPIN in rb.get('DropInPaths', '') or os.path.exists(DROPIN):
             raise Halt('B11_dropin_still_present')
         CTX['dropin_cleaned'] = True
         steps.append({'id': 'B11', 'name': 'one-shot drop-in removed and read back', 'result': 'PASS'})
     except Halt as h:
         steps.append({'id': 'B11', 'name': 'one-shot drop-in removal', 'result': 'FAIL', 'reason': h.code})
-        facts['dropin_left_in_place'] = os.path.exists(fs(DROPIN))
+        facts['dropin_left_in_place'] = os.path.exists(DROPIN)
     except Exception as exc:
         steps.append({'id': 'B11', 'name': 'one-shot drop-in removal', 'result': 'FAIL',
                       'reason': 'uncertain_%s' % type(exc).__name__})
@@ -1505,10 +1499,10 @@ def cleanup_dropin(steps, facts):
 
 def residue(p):
     """Paths that may remain after a halt. Reported in the receipt so that cleanup can be checked."""
-    left = {'release_root': os.path.exists(fs(release_root(p))), 'stop_dir': os.path.exists(fs(stop_dir_of(p))),
-            'state_dir': os.path.exists(fs(p['state_dir'])),
-            'lease_file': os.path.exists(fs(p['lease_file'])), 'unit_file': os.path.exists(fs(UNIT_PATH)),
-            'dropin_file': os.path.exists(fs(DROPIN))}
+    left = {'release_root': os.path.exists(release_root(p)), 'stop_dir': os.path.exists(stop_dir_of(p)),
+            'state_dir': os.path.exists(p['state_dir']),
+            'lease_file': os.path.exists(p['lease_file']), 'unit_file': os.path.exists(UNIT_PATH),
+            'dropin_file': os.path.exists(DROPIN)}
     return left
 
 
