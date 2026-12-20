@@ -1,0 +1,100 @@
+{
+  "schema": "conet-cl-deploy-qa-markers-1",
+  "note": "Marker categories for the frozen-source check. Patterns are Python re. Exemptions bind file, category, literal, file sha256, count and reason.",
+  "markers": [
+    {
+      "id": "test-seam",
+      "regex": "(?i:\\btest[ _-]?seams?\\b)|\\bROOTFS\\b|(?i:\\btest suite\\b)|(?i:\\btest[ _-]?hooks?\\b)|(?i:\\bfor[ _-]?tests?\\b)"
+    },
+    {
+      "id": "mock-fake-stub",
+      "regex": "\\b(?i:mock|fake|stub|fixture|simulat|inject|stand-?in|harness)\\w*"
+    },
+    {
+      "id": "debug-entry",
+      "regex": "(?i:\\bdebugger\\b)|(?i:\\bdebug[ _-]?(?:entry|hook|endpoint|route|port)\\b)|--debug\\b|\\bDEBUG_[A-Z0-9_]+\\b"
+    },
+    {
+      "id": "selftest-entry",
+      "regex": "(?i:\\bself[ _-]?tests?\\b)|--self-?test\\b|(?i:\\bselftest)"
+    },
+    {
+      "id": "qa-switch",
+      "regex": "ALLOW_FRESH_STATE|\\bCLAIM_TEST_[A-Z0-9_]*|\\bCL_TEST_[A-Z0-9_]*|_TEST_[A-Z0-9_]+|\\bTEST_[A-Z0-9_]+|\\bQA_[A-Z0-9_]+|_QA_[A-Z0-9_]+"
+    },
+    {
+      "id": "qa-mode",
+      "regex": "\\bqa[A-Z][A-Za-z0-9]*\\b|\\bQA\\b|(?i:\\bqa[ _-]?(?:mode|variant|build|flavor|buildtype)\\b)|(?i:\\bis_?qa\\b)"
+    },
+    {
+      "id": "review-round",
+      "regex": "\\br[0-9]+\\.[0-9]+(?:\\.[0-9]+)?\\b"
+    },
+    {
+      "id": "finding-label",
+      "regex": "\\bN[0-9]{1,2}\\b"
+    },
+    {
+      "id": "ticket-label",
+      "regex": "\\bJ[0-9]{3,}\\b|\\bCL-[0-9]+\\b|\\bR-[A-Z][A-Za-z0-9]*[0-9]\\b|\\b(?:IMPL|BRIEF)-[A-Za-z0-9]"
+    },
+    {
+      "id": "batch-label",
+      "regex": "(?i:\\bbatch[ _-]?[0-9]+\\b)|\\bS[0-9]+-[0-9]+\\b|\\bRV[0-9]+\\b"
+    },
+    {
+      "id": "session-label",
+      "regex": "\\blocal_[0-9a-f]{8}\\b"
+    },
+    {
+      "id": "ip-address",
+      "regex": "\\b(?!127\\.)(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\b"
+    },
+    {
+      "id": "pem-private-key",
+      "regex": "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
+    }
+  ],
+  "fileSet": [
+    "README.md",
+    "cl_fresh_cutover/remote_cl_fresh_cutover.py",
+    "cl_fresh_cutover/s3_readonly.py",
+    "release_gate/GATE.expected.sha256",
+    "release_gate/frozen_source_check.py",
+    "release_gate/qa-markers.json"
+  ],
+  "exemptions": [
+    {
+      "file": "cl_fresh_cutover/remote_cl_fresh_cutover.py",
+      "marker": "qa-switch",
+      "literal": "ALLOW_FRESH_STATE",
+      "sha256": "c28107bba4397a0ca62538807bc59b77f67d6272d896eefe8194ed175f8f2bd2",
+      "count": 2,
+      "reason": "Refusal name only: FORBIDDEN_ENV and DAEMON_READ_KEYS (unreviewed v1 names are refused). The tool never sets it; the formal build does not read it."
+    },
+    {
+      "file": "cl_fresh_cutover/remote_cl_fresh_cutover.py",
+      "marker": "qa-mode",
+      "literal": "frozen-source QA check PASS",
+      "sha256": "c28107bba4397a0ca62538807bc59b77f67d6272d896eefe8194ed175f8f2bd2",
+      "count": 1,
+      "reason": "Step label for the product repository formal check (frozen-source gate run in stage B3). Not a QA mode."
+    },
+    {
+      "file": "cl_fresh_cutover/remote_cl_fresh_cutover.py",
+      "marker": "review-round",
+      "literal": "TOOL_REV = 'r6.3.8'",
+      "sha256": "c28107bba4397a0ca62538807bc59b77f67d6272d896eefe8194ed175f8f2bd2",
+      "count": 1,
+      "reason": "Tool version number only: the tool revision string that identifies which version of this tool ran. Not an internal review label."
+    },
+    {
+      "file": "README.md",
+      "marker": "review-round",
+      "literal": "(tool r6.3.8)",
+      "sha256": "6bc41fb83518e8f27a40831957b2b283f9d943559497a445c9fde07d688a594d",
+      "count": 1,
+      "reason": "Tool version number only in the README description of this tool. Not an internal review label."
+    }
+  ]
+}

@@ -82,3 +82,17 @@ Service-user steps (git clone/checkout, `npm ci`, archive extract, frozen-source
 directory so cache and logs stay inside the release tree. After the package is promoted, B5 recursively
 `lchown`s the package tree to the service user (without following symlinks) and re-checks
 `MANIFEST.expected.sha256` as that user so `WorkingDirectory` and `ExecStartPre` remain readable.
+
+## Frozen-source marker check
+
+`release_gate/` holds the marker check for frozen source:
+
+- `frozen_source_check.py`: Python 3 standard library only. Read-only, no network.
+- `qa-markers.json`: marker categories, the file set, and the exemptions. Each exemption binds a file, a category, a literal, the file's sha256, a count and a reason.
+- `GATE.expected.sha256`: pins for the checker and the manifest.
+
+Run it on an export of the frozen commit, never on a working tree:
+
+    d=$(mktemp -d) && git archive <commit> | tar -x -C "$d" && python3 -I -B "$d/release_gate/frozen_source_check.py" "$d"
+
+Exit codes: 0 PASS, 1 FAIL, 2 usage or read error. The last line is `RESULT PASS` or `RESULT FAIL`. Before freezing, building, uploading or deploying, the result must be `RESULT PASS`. The checker prints the file, line and category of each hit, never the line content.
